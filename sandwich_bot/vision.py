@@ -92,9 +92,11 @@ def _whiteish(img: np.ndarray, b: TextBox) -> bool:
 
 
 # ------------------------------------------------------------------- label
+LABEL_ROI = (0.0, 0.05, 0.885, 0.62)   # wide: the label moves with the camera angle
+
+
 def read_label(frame: Frame, roi=None) -> tm.Label | None:
-    roi = roi or (0.28, 0.08, 0.72, 0.40)
-    return tm.parse_label(frame.ocr(roi))
+    return tm.parse_label(frame.ocr(roi or LABEL_ROI))
 
 
 # --------------------------------------------------------------- holding
@@ -125,8 +127,12 @@ def in_game(frame: Frame) -> bool:
 
     (False while a dialog dims the screen or a toast covers the top bar.)
     """
-    return (_orange_frac(frame.crop((0.585, 0.050, 0.715, 0.098))) > 0.6
-            and _orange_frac(frame.crop((0.485, 0.047, 0.515, 0.096))) > 0.3)
+    home = frame.crop((0.585, 0.050, 0.715, 0.098))
+    if _orange_frac(home) <= 0.6 or _orange_frac(frame.crop((0.485, 0.047, 0.515, 0.096))) <= 0.3:
+        return False
+    # dialogs (Disconnected, purchase) blur/dim the HUD: the Home text loses its sharpness
+    sharp = cv2.Laplacian(cv2.cvtColor(home, cv2.COLOR_BGR2GRAY), cv2.CV_64F).var()
+    return sharp > 800
 
 
 def floor(frame: Frame) -> str | None:

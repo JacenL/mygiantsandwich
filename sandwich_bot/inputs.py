@@ -23,8 +23,10 @@ KEY = {
     "a": 0, "s": 1, "d": 2, "w": 13, "e": 14, "i": 34, "o": 31,
     "left": 123, "right": 124, "down": 125, "up": 126,
     "pageup": 116, "pagedown": 121,
+    "period": 47,   # ONLY used to close Roblox's emote wheel, which '.' toggles
 }
 F8, F9 = 100, 101
+KEY_P, KEY_Q = 35, 12   # with Control+Option: pause/resume, quit
 # never sent under any circumstances (Enter could confirm a Buy button, Space
 # can activate focused GUI buttons, Escape opens menus)
 FORBIDDEN_KEYCODES = {36, 76, 52, 49, 53}
@@ -249,6 +251,7 @@ class InputMonitor(threading.Thread):
         self.ok = threading.Event()
         self.failed = threading.Event()
         self.untagged_seen = 0
+        self.recent_keys: list[tuple[int, int]] = []   # (keycode, flags) of real key presses
         self._last_toggle = 0.0
         self._tap = None
 
@@ -262,23 +265,29 @@ class InputMonitor(threading.Thread):
                 return event
             if etype == Quartz.kCGEventKeyDown:
                 code = Quartz.CGEventGetIntegerValueField(event, Quartz.kCGKeyboardEventKeycode)
+                flags = Quartz.CGEventGetFlags(event)
+                self.recent_keys.append((int(code), int(flags)))
+                del self.recent_keys[:-20]
                 now = time.time()
-                if code == F9:
-                    self.ctl.stop("F9 pressed")
+                ctrl_opt = (flags & Quartz.kCGEventFlagMaskControl) and (flags & Quartz.kCGEventFlagMaskAlternate)
+                # quit: F9, or Control+Option+Q
+                if code == F9 or (ctrl_opt and code == KEY_Q):
+                    self.ctl.stop("quit hotkey pressed")
                     return event
-                if code == F8 and now - self._last_toggle > 0.4:
+                # pause/resume: F8, or Control+Option+P
+                if (code == F8 or (ctrl_opt and code == KEY_P)) and now - self._last_toggle > 0.4:
                     self._last_toggle = now
                     if self.ctl.paused.is_set():
                         self.ctl.resume()
                     else:
-                        self.ctl.pause("F8 pressed")
+                        self.ctl.pause("pause hotkey pressed")
                     return event
             # any other real input => pause (user is back at the keyboard)
             self.untagged_seen += 1
             if self.auto_pause and not self.ctl.paused.is_set():
                 # ignore untagged events within 40 ms of our own posts (OS echoes)
                 if time.time() - self.inputs.last_post > 0.04:
-                    self.ctl.pause("you touched the keyboard/trackpad (press F8 to resume)")
+                    self.ctl.pause("you touched the keyboard/trackpad (type r + Return in the bot window to resume)")
         except Exception:  # never let the callback throw into the OS
             log.exception("input monitor callback error")
         return event

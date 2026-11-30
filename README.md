@@ -16,9 +16,9 @@ It only reads the screen (screenshots, Apple's built-in OCR, colour detection) a
 ./run.sh --once       # deliver one of each food, then exit
 ```
 
-- **Pause or resume:** **fn + F8**. On MacBook keyboards the F-keys need `fn` held.
-- **Quit:** **fn + F9**.
-- **Auto-pause:** touching the keyboard or trackpad pauses the bot immediately. Press fn + F8 when you're done.
+- **Pause, resume or quit:** in the bot's Terminal window, type **`p`**, **`r`** or **`q`** and press Return.
+- **Hotkeys:** **⌃ Control + ⌥ Option + P** pauses or resumes; **⌃ Control + ⌥ Option + Q** quits. (fn + F8 doesn't work on this Mac.)
+- **Auto-pause:** touching the keyboard or trackpad pauses the bot immediately. Type `r` + Return in its window when you're done.
 - **Alerts and logs:** you get a Mac notification when the bot pauses, stops, or needs help. Everything is also written to `logs/bot.log`.
 
 ## Safety rules (built in, covered by `tests/test_safety.py`)
@@ -41,7 +41,7 @@ It only reads the screen (screenshots, Apple's built-in OCR, colour detection) a
 
 ```zsh
 .venv/bin/python -m sandwich_bot.calibrate test     # prints what the bot sees, saves debug/calibrate_test.jpg
-.venv/bin/python -m sandwich_bot.calibrate input    # synthetic input must NOT pause; your touch MUST pause; fn+F8 resumes
+.venv/bin/python -m sandwich_bot.calibrate input    # synthetic input must NOT pause; your touch MUST pause; typing r + Return resumes
 .venv/bin/python -m sandwich_bot.calibrate home     # clicks Home, confirms the Pull Lever prompt
 .venv/bin/python -m sandwich_bot.calibrate camera   # do the arrow keys turn the camera? (else set "rotate_method": "drag" in config.json)
 .venv/bin/python -m sandwich_bot.calibrate lever    # one lever pull + label reads

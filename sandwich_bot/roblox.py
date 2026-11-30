@@ -23,10 +23,24 @@ def frontmost_is_roblox() -> bool:
     return "roblox" in name.lower()
 
 
-def focus() -> None:
+def focus(wait_visible: float = 6.0) -> bool:
+    """Bring Roblox to the front and wait until its fullscreen space is really
+    on screen (macOS slides between spaces; screenshots taken during the slide
+    show the old space). Returns True once the game HUD is visible."""
     subprocess.run(["osascript", "-e", 'tell application "Roblox" to activate'],
                    capture_output=True, timeout=10)
-    time.sleep(0.6)
+    from . import vision
+    from .capture import snap
+    end = time.time() + wait_visible
+    time.sleep(0.4)
+    while time.time() < end:
+        if frontmost_is_roblox():
+            fr = snap()
+            if vision.in_game(fr) or vision.disconnected(fr) or vision.loading_screen(fr):
+                time.sleep(0.3)   # let the slide animation fully settle
+                return True
+        time.sleep(0.25)
+    return False
 
 
 def quit_app() -> None:

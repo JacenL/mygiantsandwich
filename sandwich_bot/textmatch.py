@@ -46,6 +46,17 @@ def match_food(text: str) -> tuple[str | None, float]:
     return (best, best_r) if best_r >= need else (None, best_r)
 
 
+def match_food_loose(text: str) -> str | None:
+    """A target name embedded in merged OCR text ('INSER Kiwi', 'SEKiwi').
+    Only ever used together with a matching price."""
+    t = norm(text).replace(" ", "")
+    for key, food in FOODS.items():
+        n = norm(food.name).replace(" ", "")
+        if len(n) >= 4 and n in t:
+            return key
+    return None
+
+
 def match_rarity(text: str) -> str | None:
     t = norm(text)
     if not t or len(t) > 12:
@@ -129,6 +140,10 @@ def parse_label(boxes) -> Label | None:
         confident = False
         if food:
             confident = rarity == "Secret" or (price_txt is not None and price_matches(price_txt, food))
+        else:
+            loose = match_food_loose(name_b.text)
+            if loose and rarity == "Secret" and price_txt is not None and price_matches(price_txt, loose):
+                food, confident = loose, True
         lab = Label(food, name_b.text, rarity, price_txt, name_b.cx, name_b.cy, confident)
         if best is None or (lab.food and not best.food):
             best = lab

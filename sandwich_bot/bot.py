@@ -4,7 +4,7 @@
     .venv/bin/python -m sandwich_bot.bot --dry-run  # 100 lever pulls, never buys
     .venv/bin/python -m sandwich_bot.bot --once     # one delivery of each food, then exit
 
-F8 pause/resume, F9 quit. Touching the keyboard/trackpad pauses the bot.
+Control+Option+P (or fn+F8) pause/resume, Control+Option+Q (or fn+F9) quit.\nTouching the keyboard/trackpad pauses the bot.
 """
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ import sys
 import time
 import traceback
 
-from . import config, roblox
+from . import config, console, roblox
 from . import vision as V
 from .capture import screen_points, snap
 from .config import FOODS, ROOT
@@ -225,7 +225,9 @@ class Bot:
         if not self.preflight():
             return 2
         caf = subprocess.Popen(["caffeinate", "-dimsu", "-w", str(os.getpid())])
-        notify("Sandwich bot started. F8 = pause/resume, F9 = quit.", sound=False)
+        console.start(self.ctl)
+        print("\nRunning. " + console.HELP + "\n(also: Control+Option+P pause/resume, Control+Option+Q quit)\n")
+        notify("Sandwich bot started. Touching the trackpad pauses it; type r + Return in its Terminal window to resume.", sound=False)
         if self.args.dry_run:
             try:
                 self.game.ensure_focus()

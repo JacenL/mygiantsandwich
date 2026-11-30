@@ -48,11 +48,22 @@ def beep():
 def cmd_test():
     cfg, ctl, inp, game = _setup()
     print("switching to Roblox for a screenshot (nothing is pressed)...")
-    roblox.focus()
-    time.sleep(1.5)
+    visible = roblox.focus(wait_visible=8)
     roblox_front = roblox.frontmost_is_roblox()
     fr = snap()
     back_to_terminal()
+    if not visible:
+        from AppKit import NSWorkspace
+        app = NSWorkspace.sharedWorkspace().frontmostApplication()
+        print("!! Roblox's game screen never appeared -- is Roblox open and in the game?")
+        print("   frontmost app was:", app.localizedName() if app else None, "| roblox front:", roblox_front)
+        print(f"   home-button orange={V._orange_frac(fr.crop((0.585, 0.050, 0.715, 0.098))):.2f} (need >0.6), "
+              f"floor-button orange={V._orange_frac(fr.crop((0.485, 0.047, 0.515, 0.096))):.2f} (need >0.3)")
+        os.makedirs(os.path.join(ROOT, "debug"), exist_ok=True)
+        strip = fr.img[: int(0.13 * fr.H), int(0.30 * fr.W): int(0.80 * fr.W)]   # top-centre strip only
+        cv2.imwrite(os.path.join(ROOT, "debug", "topstrip.jpg"), cv2.resize(strip, None, fx=0.5, fy=0.5))
+        print("   saved only the top-centre strip of the screen: debug/topstrip.jpg")
+        return
     print(f"frame {fr.W}x{fr.H}  screen points {screen_points()}  roblox was in front={roblox_front}")
     print("in_game:", V.in_game(fr), " floor:", V.floor(fr), " holding:", V.holding_food(fr))
     print("prompt:", V.find_prompt(fr))
@@ -108,11 +119,20 @@ def cmd_input():
         time.sleep(0.05)
     print("   your input was detected -> paused =", ctl.paused.is_set(), "(should be True)")
     beep()
-    print("4) NOW press fn + F8 to resume (within 10 s)...")
+    from . import console
+    console.start(ctl)
+    print("4) NOW type  r  and press Return in this window to resume (within 30 s)...")
     t = time.time()
-    while time.time() - t < 10 and ctl.paused.is_set():
+    while time.time() - t < 30 and ctl.paused.is_set():
         time.sleep(0.05)
     print("   resumed =", not ctl.paused.is_set(), "(should be True)")
+    beep()
+    print("5) NOW press Control + Option + P (the ⌃ control key, not fn/🌐) to pause (15 s)...")
+    t = time.time()
+    while time.time() - t < 15 and not ctl.paused.is_set():
+        time.sleep(0.05)
+    print("   hotkey paused =", ctl.paused.is_set(), "(should be True)")
+    print("   key codes seen:", mon.recent_keys)
 
 
 def cmd_home():
@@ -162,8 +182,27 @@ def cmd_lever():
         print(f"t+{(i + 1) * 0.15:.2f}s label:", lab)
 
 
+def cmd_align():
+    cfg, ctl, inp, game = _setup()
+    roblox.focus()
+    fr = game.snap()
+    print("emote wheel closed:", game.close_emote_wheel(fr))
+    inp.hold(["right"], 0.35)          # knock the camera off on purpose
+    time.sleep(0.4)
+    off = game._plate_x(game.snap())
+    t = time.time()
+    fr = game.home()
+    print("plate x before:", None if off is None else round(off, 3), f"| aligned in {time.time() - t:.1f}s")
+    c = V.find_collect(fr)
+    back_to_terminal()
+    print("aligned; Collect at x =", round(c.x / fr.W, 3) if c else None, "| cam_dir =", game.sched.learned.get("cam_dir"))
+    print("prompt:", V.find_prompt(fr), "| label:", V.read_label(fr))
+
+
 def main():
-    cmds = {"test": cmd_test, "input": cmd_input, "home": cmd_home, "camera": cmd_camera, "lever": cmd_lever}
+    import logging
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s.%(msecs)03d %(name)s: %(message)s", datefmt="%H:%M:%S")
+    cmds = {"align": cmd_align, "test": cmd_test, "input": cmd_input, "home": cmd_home, "camera": cmd_camera, "lever": cmd_lever}
     if len(sys.argv) < 2 or sys.argv[1] not in cmds:
         print(__doc__)
         sys.exit(1)

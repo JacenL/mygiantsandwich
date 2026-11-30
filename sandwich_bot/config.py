@@ -51,7 +51,7 @@ DEFAULTS: dict = {
         # Trash button (only visible while holding food)
         "trash_roi": [0.43, 0.915, 0.57, 0.985],
         # band holding the ground machine screens in the Home view
-        "ground_timer_band": [0.0, 0.24, 0.885, 0.42],
+        "ground_timer_band": [0.0, 0.24, 1.0, 0.42],
         # never click inside these (paid buttons, Trash, Roblox menu)
         "no_click": [
             [0.885, 0.15, 1.00, 0.75],   # right-side Robux/2X Money buttons

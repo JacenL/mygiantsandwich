@@ -74,6 +74,8 @@ class Game:
     def guard(self, fr: Frame | None = None) -> Frame:
         """Handle purchase windows / disconnects before doing anything else."""
         fr = fr or self.snap()
+        if V.in_game(fr):
+            return fr        # a purchase window or disconnect box always dims the HUD
         pw = V.purchase_window(fr)
         if pw is not None:
             self.close_purchase(fr, pw)
@@ -113,10 +115,12 @@ class Game:
     def press_e(self, expected: str, *, food: Food | None = None) -> bool:
         """Press E only if the visible prompt is exactly the expected action."""
         fr = self.snap()
-        pw = V.purchase_window(fr)
-        if pw is not None:
-            self.close_purchase(fr, pw)
-            raise NeedRecovery("purchase window was open")
+        if not V.in_game(fr):   # HUD dimmed/covered: check for a purchase window
+            pw = V.purchase_window(fr)
+            if pw is not None:
+                self.close_purchase(fr, pw)
+                raise NeedRecovery("purchase window was open")
+            return False        # something covers the HUD: never press E blind
         p = V.find_prompt(fr)
         if p is None:
             return False
@@ -151,21 +155,80 @@ class Game:
             fr = self.guard()
             if not V.in_game(fr):
                 raise NeedRecovery("not in game")
+            self.close_emote_wheel(fr)
             self.inp.click_norm(*self.S["home_btn"])
             self.inp.move(self.inp.Wp * 0.5, self.inp.Hp * 0.85)   # cursor out of the way
             self.sleep(self.T["after_home_s"])
             fr = self.guard()
             p = V.find_prompt(fr)
+            if not (p and p.action == "Pull Lever"):
+                # the prompt can take a moment to appear after the teleport
+                self.sleep(0.6)
+                fr = self.snap()
+                p = V.find_prompt(fr)
             if p and p.action == "Pull Lever":
-                return fr
-            # the prompt can take a moment to appear after the teleport
-            self.sleep(0.6)
-            fr = self.snap()
-            p = V.find_prompt(fr)
-            if p and p.action == "Pull Lever":
-                return fr
+                # Home does not reset the camera: square it up on the sandwich
+                return self.align_camera()
             log.info("home: no Pull Lever prompt yet (attempt %d) %s", attempt + 1, p)
         raise NeedRecovery("Home did not reach the lever")
+
+    def _plate_x(self, fr: Frame) -> float | None:
+        """Screen x (0..1) of the pedestal/plate: the Collect label, or the
+        food label floating over the pedestal when food hides 'Collect'."""
+        c = V.find_collect(fr)
+        if c is not None:
+            return c.x / fr.W
+        lab = V.read_label(fr)
+        if lab is not None:
+            return lab.cx / fr.W
+        return None
+
+    def close_emote_wheel(self, fr: Frame | None = None) -> bool:
+        """Roblox's emote wheel ('Select an Emote', opened by '.') covers the
+        screen. '.' toggles it closed; that is the only time '.' is pressed."""
+        fr = fr or self.snap()
+        if not [b for b in fr.text if "select an emote" in b.text.lower()]:
+            return False
+        log.warning("emote wheel is open; closing it")
+        self.inp.tap("period", 0.06)
+        self.sleep(0.5)
+        return True
+
+    def align_camera(self, max_steps: int = 24) -> Frame:
+        """Turn the camera (arrow keys) until the 'Collect' label over the
+        sandwich plate is centred, i.e. the standard view from the lever."""
+        # measured live: Right arrow moves things LEFT on screen (+1), ~0.7 screen-widths/s
+        cam_dir = self.sched.learned.get("cam_dir", 1)
+        last_x = None
+        last_key = None
+        fr = self.snap()
+        for step in range(max_steps):
+            x = self._plate_x(fr)
+            if x is None:
+                # looking away from the plate: sweep in one direction
+                self.inp.hold(["right"], 0.25)
+                self.sleep(0.3)
+                fr = self.snap()
+                last_x = None
+                continue
+            dx = x - 0.5
+            if abs(dx) <= 0.04:
+                return fr
+            # cam_dir=+1: pressing Right moves targets left -> press Right when the target is right of centre
+            k = "right" if (dx > 0) == (cam_dir > 0) else "left"
+            if last_x is not None and last_key == k and abs(x - 0.5) > abs(last_x - 0.5) + 0.02:
+                cam_dir = -cam_dir          # got worse: our idea of the direction was wrong
+                self.sched.learned["cam_dir"] = cam_dir
+                log.info("camera: flipping direction (cam_dir=%d)", cam_dir)
+                k = "left" if k == "right" else "right"
+            dur = max(0.03, min(0.3, abs(dx) * 1.1))
+            log.info("align step %d: plate x=%.3f -> %s %.2fs", step, x, k, dur)
+            self.inp.hold([k], dur)
+            last_x, last_key = x, k
+            self.sleep(0.25)
+            fr = self.snap()
+        log.warning("camera alignment did not converge")
+        return fr
 
     def go_up(self) -> Frame:
         fr = self.guard()
@@ -590,8 +653,14 @@ class Game:
             if not self.press_e("Pull Lever"):
                 self.home()
                 continue
-            self.sleep(0.75)
-            lab = V.read_label(self.snap())
+            t0 = time.time()
+            lab = None
+            while time.time() - t0 < 1.6:
+                time.sleep(self.T["label_poll_s"])
+                cand = V.read_label(self.snap())
+                if cand is not None and time.time() - t0 > 0.3 and cand.rarity:
+                    lab = cand
+                    break
             name = (lab.food or lab.name) if lab else "(no label)"
             counts[name] = counts.get(name, 0) + 1
             log.info("dry-run pull %d: %s", i + 1, lab)
