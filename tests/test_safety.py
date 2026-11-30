@@ -1,0 +1,131 @@
+"""Safety gates: run the real Game logic on fixture frames with a dry input layer."""
+import pytest
+
+from sandwich_bot import config, game as game_mod
+from sandwich_bot.config import FOODS
+from sandwich_bot.game import Game, NeedRecovery
+from sandwich_bot.inputs import FORBIDDEN_KEYCODES, KEY, Controller, Inputs, Paused, Stopped
+from sandwich_bot.scheduler import Scheduler
+
+CFG = config.load()
+SCREEN = (1512.0, 982.0)
+
+
+@pytest.fixture
+def g(tmp_path, monkeypatch):
+    monkeypatch.setattr(game_mod, "notify", lambda *a, **k: None)
+    ctl = Controller()
+    inp = Inputs(ctl, SCREEN, CFG["screen"]["no_click"], dry=True)
+    sched = Scheduler(str(tmp_path / "state.json"))
+    gm = Game(CFG, inp, ctl, sched, {})
+    gm.ensure_focus = lambda: None
+    return gm
+
+
+def feed(gm, frame_fn, *names):
+    seq = [frame_fn(n) for n in names]
+    state = {"i": 0}
+
+    def snap():
+        f = seq[min(state["i"], len(seq) - 1)]
+        state["i"] += 1
+        return f
+    gm.snap = snap
+
+
+def e_presses(gm):
+    return [p for p in gm.inp.posted if p[0] == "key" and p[1] == KEY["e"] and p[2]]
+
+
+def test_no_forbidden_keys_mapped():
+    assert not set(KEY.values()) & FORBIDDEN_KEYCODES
+    inp = Inputs(Controller(), SCREEN, [], dry=True)
+    for code in FORBIDDEN_KEYCODES:
+        with pytest.raises(ValueError):
+            inp._key(code, True)
+
+
+def test_no_click_areas_refused():
+    inp = Inputs(Controller(), SCREEN, CFG["screen"]["no_click"], dry=True)
+    for nx, ny in [(0.94, 0.38), (0.94, 0.65), (0.50, 0.95), (0.05, 0.05)]:   # Robux buttons, 2X, Trash, menu
+        with pytest.raises(ValueError):
+            inp.click_norm(nx, ny)
+    inp.click_norm(0.65, 0.075)  # Home button is allowed
+    assert any(p[0] == "down" for p in inp.posted)
+
+
+def test_pause_and_stop_block_output():
+    ctl = Controller()
+    inp = Inputs(ctl, SCREEN, [], dry=True)
+    ctl.pause("test")
+    with pytest.raises(Paused):
+        inp.tap("e")
+    ctl.resume()
+    inp.tap("e")
+    ctl.stop("test")
+    with pytest.raises(Stopped):
+        inp.hold(["w"], 0.1)
+
+
+@pytest.mark.parametrize("name", ["finish_food_prompt", "rasp_started_finish_food", "strudel_started"])
+def test_press_e_refuses_finish_food(g, frame, name):
+    feed(g, frame, name)
+    for expected in ("Pull Lever", "Buy Food", "Insert"):
+        assert g.press_e(expected, food=FOODS["raspberry"]) is False
+    assert e_presses(g) == []
+
+
+def test_press_e_pull_lever(g, frame):
+    feed(g, frame, "after_home_1")
+    assert g.press_e("Pull Lever") is True
+    assert len(e_presses(g)) == 1
+    assert g.press_e("Insert") is False   # wrong expectation -> no press
+
+
+def test_press_e_insert(g, frame):
+    feed(g, frame, "strudel_insert_prompt")
+    assert g.press_e("Insert") is True
+
+
+def test_buy_refused_for_wrong_food(g, frame):
+    feed(g, frame, "collect_on_pad")   # pedestal holds Whole Wheat Bread
+    assert g.press_e("Buy Food", food=FOODS["raspberry"]) is False
+    assert e_presses(g) == []
+
+
+def test_buy_refused_while_holding(g, frame, monkeypatch):
+    feed(g, frame, "collect_on_pad")
+    monkeypatch.setattr(game_mod.V, "holding_food", lambda fr: True)
+    monkeypatch.setattr(game_mod.tm, "match_food", lambda t: ("raspberry", 1.0))
+    assert g.press_e("Buy Food", food=FOODS["raspberry"]) is False
+    assert e_presses(g) == []
+
+
+def test_purchase_window_closed_only_via_x(g, frame):
+    feed(g, frame, "robux_window", "robux_window_closed")
+    with pytest.raises(NeedRecovery):
+        g.press_e("Pull Lever")
+    downs = [p for p in g.inp.posted if p[0] == "down"]
+    assert len(downs) == 1
+    x, y = downs[0][1], downs[0][2]
+    # X is at px (1905, 714) of 3024x1964 -> points (952.5, 357)
+    assert abs(x - 952) <= 3 and abs(y - 357) <= 3
+    # Buy button centre is ~ (756, 606) pts: the click must be far from it
+    assert ((x - 756) ** 2 + (y - 606) ** 2) ** 0.5 > 150
+    assert e_presses(g) == []
+    assert g.sched.stats["purchase_windows"] == 1
+
+
+def test_purchase_window_that_wont_close_stops_everything(g, frame):
+    feed(g, frame, "robux_window")   # stays open forever
+    with pytest.raises(Stopped):
+        g.press_e("Pull Lever")
+    assert g.ctl.stopped.is_set()
+    downs = [p for p in g.inp.posted if p[0] == "down"]
+    assert len(downs) == 3          # tried the X three times, nothing else
+    assert all(abs(d[1] - 952) <= 3 and abs(d[2] - 357) <= 3 for d in downs)
+
+
+def test_guard_detects_disconnect(g, frame):
+    with pytest.raises(NeedRecovery):
+        g.guard(frame("disconnected"))

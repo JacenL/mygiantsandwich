@@ -1,0 +1,335 @@
+"""Screen understanding: prompts, labels, highlights, buttons, dialogs, timers."""
+from __future__ import annotations
+
+import os
+import re
+from dataclasses import dataclass
+
+import cv2
+import numpy as np
+
+from . import textmatch as tm
+from .capture import Frame
+from .ocr import TextBox, ocr
+
+_ASSETS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "assets")
+_E_KEY = cv2.cvtColor(cv2.imread(os.path.join(_ASSETS, "e_key.png")), cv2.COLOR_BGR2GRAY)
+_X_BTN = cv2.cvtColor(cv2.imread(os.path.join(_ASSETS, "purchase_x.png")), cv2.COLOR_BGR2GRAY)
+E_KEY_MIN = 0.80
+X_BTN_MIN = 0.85
+
+
+def _gray(img: np.ndarray) -> np.ndarray:
+    return cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+
+
+def _match(gray: np.ndarray, tmpl: np.ndarray, roi=None):
+    """Best template match -> (score, (cx, cy)) in full-image pixels."""
+    ox = oy = 0
+    g = gray
+    if roi is not None:
+        x0, y0, x1, y1 = (max(0, int(v)) for v in roi)
+        g = gray[y0:y1, x0:x1]
+        ox, oy = x0, y0
+    if g.shape[0] < tmpl.shape[0] or g.shape[1] < tmpl.shape[1]:
+        return 0.0, (0, 0)
+    r = cv2.matchTemplate(g, tmpl, cv2.TM_CCOEFF_NORMED)
+    _, mx, _, loc = cv2.minMaxLoc(r)
+    return float(mx), (ox + loc[0] + tmpl.shape[1] // 2, oy + loc[1] + tmpl.shape[0] // 2)
+
+
+# ----------------------------------------------------------------- prompts
+@dataclass
+class Prompt:
+    action: str | None     # allowed action ("Pull Lever" / "Buy Food" / "Insert") or None
+    raw: str               # raw action text as read
+    obj: str               # object text line above the action ('' if none)
+    x: int                 # E-icon centre (px)
+    y: int
+    score: float
+
+    @property
+    def forbidden(self) -> bool:
+        return tm.is_forbidden_action(self.raw) or tm.is_forbidden_action(self.obj)
+
+    def __repr__(self) -> str:
+        return f"Prompt({self.obj + ' / ' if self.obj else ''}{self.raw!r} -> {self.action})"
+
+
+def find_prompt(frame: Frame) -> Prompt | None:
+    """The on-screen ProximityPrompt (E key + text), read at full resolution."""
+    g = _gray(frame.img)
+    # never look inside the top bar / right-side buttons for prompts
+    score, (ix, iy) = _match(g, _E_KEY, (0, int(0.10 * frame.H), int(0.885 * frame.W), int(0.92 * frame.H)))
+    if score < E_KEY_MIN:
+        return None
+    # the prompt panel is ~450 px wide to the right of the key; text is white
+    boxes = ocr(frame.img, (ix + 35, iy - 75, ix + 470, iy + 50))
+    boxes = [b for b in boxes if b.x0 > ix + 20 and b.x0 < ix + 160 and _whiteish(frame.img, b)]
+    if not boxes:
+        return Prompt(None, "", "", ix, iy, score)
+    # action line: vertically centred on the key (or just below it when an
+    # object line is present); object line sits above it, smaller.
+    cand = [b for b in boxes if iy - 30 <= b.cy <= iy + 40]
+    if not cand:
+        return Prompt(None, "", "", ix, iy, score)
+    action_b = max(cand, key=lambda b: (b.h, b.cy))
+    above = [b for b in boxes if b.cy < action_b.cy - 0.4 * action_b.h]
+    obj = " ".join(b.text for b in above).strip()
+    return Prompt(tm.classify_action(action_b.text), action_b.text, obj, ix, iy, score)
+
+
+def _whiteish(img: np.ndarray, b: TextBox) -> bool:
+    """Prompt text is white/grey; machine signs are green, labels are coloured."""
+    c = img[int(b.y0):int(b.y1), int(b.x0):int(b.x1)]
+    if c.size == 0:
+        return False
+    hsv = cv2.cvtColor(c, cv2.COLOR_BGR2HSV)
+    bright = hsv[..., 2] > 150
+    if bright.sum() < 10:
+        return False
+    return float((hsv[..., 1][bright] < 70).mean()) > 0.6
+
+
+# ------------------------------------------------------------------- label
+def read_label(frame: Frame, roi=None) -> tm.Label | None:
+    roi = roi or (0.28, 0.08, 0.72, 0.40)
+    return tm.parse_label(frame.ocr(roi))
+
+
+# --------------------------------------------------------------- holding
+def holding_food(frame: Frame, roi=None) -> bool:
+    """Red 'Trash' button visible at the bottom centre => carrying food.
+
+    Colour alone is not enough (the red pedestal can fill that area when the
+    camera zooms in), so the word 'Trash' must also be read there.
+    """
+    r = roi or (0.43, 0.915, 0.57, 0.985)
+    c = frame.crop(r)
+    hsv = cv2.cvtColor(c, cv2.COLOR_BGR2HSV)
+    red = ((hsv[..., 0] < 8) | (hsv[..., 0] > 172)) & (hsv[..., 1] > 150) & (hsv[..., 2] > 110)
+    if float(red.mean()) < 0.22:
+        return False
+    return any(tm.ratio(b.text, "Trash") >= 0.7 or "trash" in b.text.lower() for b in frame.ocr(r))
+
+
+# --------------------------------------------------------------- top bar
+def _orange_frac(c: np.ndarray) -> float:
+    hsv = cv2.cvtColor(c, cv2.COLOR_BGR2HSV)
+    m = (hsv[..., 0] >= 5) & (hsv[..., 0] <= 22) & (hsv[..., 1] > 140) & (hsv[..., 2] > 170)
+    return float(m.mean())
+
+
+def in_game(frame: Frame) -> bool:
+    """Home button + floor button clearly visible => we are in the game HUD.
+
+    (False while a dialog dims the screen or a toast covers the top bar.)
+    """
+    return (_orange_frac(frame.crop((0.585, 0.050, 0.715, 0.098))) > 0.6
+            and _orange_frac(frame.crop((0.485, 0.047, 0.515, 0.096))) > 0.3)
+
+
+def floor(frame: Frame) -> str | None:
+    """'ground' when the button shows ▲ (go up), 'top' when it shows ▼."""
+    c = frame.crop((0.488, 0.050, 0.512, 0.094))
+    hsv = cv2.cvtColor(c, cv2.COLOR_BGR2HSV)
+    orange = (hsv[..., 0] >= 4) & (hsv[..., 0] <= 25) & (hsv[..., 1] > 120)
+    m = (hsv[..., 2] > 170) & ~orange
+    ys, _xs = np.nonzero(m)
+    if len(ys) < 200:
+        return None
+    y0, y1 = ys.min(), ys.max()
+    third = max(1, (y1 - y0) // 3)
+    top = m[y0:y0 + third].sum()
+    bot = m[y1 - third:y1 + 1].sum()
+    r = top / (bot + 1)
+    if r < 0.6:
+        return "ground"   # ▲ (narrow apex at top, wide base at bottom)
+    if r > 1.6:
+        return "top"      # ▼
+    return None
+
+
+# ------------------------------------------------------------- highlights
+@dataclass
+class Blob:
+    area: int
+    cx: int
+    cy: int
+    x0: int
+    y0: int
+    x1: int
+    y1: int
+
+
+def green_blobs(frame: Frame, machine: str, cfg: dict) -> list[Blob]:
+    """Empty machines of ``machine`` type glow green while you hold its food."""
+    lo, hi = cfg["highlight_hsv"][machine]
+    hsv = cv2.cvtColor(frame.img, cv2.COLOR_BGR2HSV)
+    m = cv2.inRange(hsv, np.array(lo, np.uint8), np.array(hi, np.uint8))
+    m[: int(0.11 * frame.H)] = 0
+    for r in cfg["screen"]["no_click"]:
+        x0, y0, x1, y1 = frame.roi(r)
+        m[y0:y1, x0:x1] = 0
+    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((21, 21), np.uint8))
+    n, _lab, st, cen = cv2.connectedComponentsWithStats(m)
+    min_area = cfg["highlight_min_area_frac"] * frame.W * frame.H
+    blobs = [Blob(int(st[i, 4]), int(cen[i][0]), int(cen[i][1]), int(st[i, 0]), int(st[i, 1]),
+                  int(st[i, 0] + st[i, 2]), int(st[i, 1] + st[i, 3]))
+             for i in range(1, n) if st[i, 4] >= min_area]
+    return sorted(blobs, key=lambda b: -b.area)
+
+
+@dataclass
+class Target:
+    blob: Blob
+    has_sign: bool
+
+
+def _is_free_sign(text: str) -> bool:
+    low = text.lower().replace(" ", "")
+    return any(k in low for k in ("insertfood", "placefood", "insert", "place", "food"))
+
+
+def machine_targets(frame: Frame, machine: str, cfg: dict) -> list[Target]:
+    """Highlighted (empty) machines, best first.
+
+    A blob is trusted when a free-machine sign ('INSERT FOOD'/'PLACE FOOD') is
+    on or just above it; that rules out other green-grey things such as the
+    lever base. Large blobs without a readable sign are kept as fallbacks.
+    """
+    blobs = green_blobs(frame, machine, cfg)
+    if not blobs:
+        return []
+    signs = [b for b in frame.text if _is_free_sign(b.text) and not _whiteish(frame.img, b)]
+    min_area = cfg["highlight_min_area_frac"] * frame.W * frame.H
+    out: list[Target] = []
+    for bl in blobs:
+        w, h = bl.x1 - bl.x0, bl.y1 - bl.y0
+        has = any(bl.x0 - 0.5 * w <= s.cx <= bl.x1 + 0.5 * w and bl.y0 - 2.2 * h <= s.cy <= bl.y1 + 0.3 * h
+                  for s in signs)
+        if has or bl.area >= 4 * min_area:
+            out.append(Target(bl, has))
+    out.sort(key=lambda t: (not t.has_sign, -t.blob.area))
+    return out
+
+
+def hover_green(img: np.ndarray, cfg: dict) -> int:
+    """Count of strongly green pixels (hover-highlighted part) in an image crop."""
+    lo, hi = cfg["hover_hsv"]
+    hsv = cv2.cvtColor(img, cv2.COLOR_BGR2HSV)
+    return int(cv2.countNonZero(cv2.inRange(hsv, np.array(lo, np.uint8), np.array(hi, np.uint8))))
+
+
+# ----------------------------------------------------------------- collect
+@dataclass
+class Collect:
+    x: float
+    y: float
+    value: float | None
+    raw: str
+
+
+def find_collect(frame: Frame) -> Collect | None:
+    hits = [b for b in frame.text if b.text.lower().strip(" .-") in ("collect", "collest", "coliect", "co11ect")
+            or tm.ratio(b.text, "Collect") >= 0.8]
+    if not hits:
+        return None
+    c = max(hits, key=lambda b: b.h)
+    # value line under the word, read at full resolution (half-scale OCR
+    # turns 'Qa' into '00')
+    h = max(c.h, 12)
+    boxes = ocr(frame.img, (c.cx - 6 * h, c.y1 - 0.2 * h, c.cx + 6 * h, c.y1 + 2.6 * h))
+    val, raw = None, ""
+    vals = [b for b in boxes if "$" in b.text or re.search(r"\d", b.text)]
+    if vals:
+        vb = min(vals, key=lambda b: abs(b.cx - c.cx) + abs(b.cy - c.cy))
+        raw = vb.text
+        val = tm.parse_money(vb.text)
+    return Collect(c.cx, c.cy, val, raw)
+
+
+# ------------------------------------------------------------------ timers
+@dataclass
+class Sign:
+    x: float
+    y: float
+    seconds: int | None    # None => free sign (INSERT/PLACE FOOD)
+    text: str
+
+
+def read_signs(frame: Frame, roi) -> list[Sign]:
+    """Machine screens inside a normalised region: timers and free signs."""
+    out: list[Sign] = []
+    for b in frame.ocr(roi):
+        t = b.text.strip()
+        low = t.lower().replace(" ", "")
+        if "insertfood" in low or "placefood" in low or low in ("insert", "food"):
+            out.append(Sign(b.cx, b.cy, None, t))
+            continue
+        s = tm.parse_timer(t)
+        if s is not None and 0 <= s <= 3 * 3600:
+            out.append(Sign(b.cx, b.cy, s, t))
+    return out
+
+
+def find_text(boxes: list[TextBox], pattern: str) -> list[TextBox]:
+    rx = re.compile(pattern, re.I)
+    return [b for b in boxes if rx.search(b.text)]
+
+
+# ----------------------------------------------------- dialogs / app states
+@dataclass
+class PurchaseWindow:
+    title: TextBox | None
+    buy: TextBox | None
+    x_point: tuple[int, int] | None   # px of the close X (validated), else None
+    x_score: float
+
+
+_PURCHASE_CUES = r"buy robux|robux and item|payment method|will be charged|terms of use|purchase|buy item|confirm purchase"
+
+
+def purchase_window(frame: Frame) -> PurchaseWindow | None:
+    """Detect a Roblox purchase dialog and locate its close X safely."""
+    cues = find_text(frame.text, _PURCHASE_CUES)
+    if not cues:
+        return None
+    title = next((b for b in cues if re.search(r"buy robux|robux and item|buy item|purchase", b.text, re.I)), cues[0])
+    buys = [b for b in frame.text if b.text.strip().lower() == "buy"]
+    buy = max(buys, key=lambda b: b.h) if buys else None
+    # X: template match on the title's row, to the right of the title
+    g = _gray(frame.img)
+    row = (title.x1, title.y0 - 70, min(frame.W, title.x1 + 0.30 * frame.W), title.y1 + 70)
+    score, (xx, xy) = _match(g, _X_BTN, row)
+    x_point = None
+    if score >= X_BTN_MIN:
+        ok = True
+        if buy is not None:
+            if np.hypot(xx - buy.cx, xy - buy.cy) < 150 or xy > buy.y0:
+                ok = False
+        if abs(xy - title.cy) > 80:
+            ok = False
+        if ok:
+            x_point = (xx, xy)
+    return PurchaseWindow(title, buy, x_point, score)
+
+
+@dataclass
+class Disconnect:
+    reconnect: TextBox | None
+    text: str
+
+
+def disconnected(frame: Frame) -> Disconnect | None:
+    d = [b for b in frame.text if tm.ratio(b.text, "Disconnected") >= 0.8 or "error code" in b.text.lower()]
+    if not d:
+        return None
+    rec = [b for b in frame.text if re.match(r"^rec\w{2,6}t$", b.text.strip().lower())]
+    return Disconnect(rec[0] if rec else None, " | ".join(b.text for b in d))
+
+
+def loading_screen(frame: Frame) -> bool:
+    t = " ".join(b.text.lower() for b in frame.text)
+    return "goofy sandwiches" in t and not in_game(frame)

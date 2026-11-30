@@ -1,0 +1,182 @@
+"""Machine timers per type, persisted to state.json (survives restarts).
+
+Each machine type has N slots; a slot holds the epoch time the machine
+becomes free (``ready_at``), or None when unknown. Unknown slots are treated
+as "maybe free" so the bot will try them; a failed attempt marks them busy
+for a while (``presume_busy``).
+"""
+from __future__ import annotations
+
+import json
+import os
+import time
+from datetime import date
+
+from .config import FOODS, Food
+
+MACHINES = ("toaster", "pan", "board")
+
+
+class Scheduler:
+    def __init__(self, path: str, n: int = 5, ready_margin_s: float = 3.0):
+        self.path = path
+        self.n = n
+        self.margin = ready_margin_s
+        self.slots: dict[str, list[float | None]] = {m: [None] * n for m in MACHINES}
+        self.stats: dict = {"delivered": {k: 0 for k in FOODS}, "pulls": 0, "collects": 0,
+                            "rescues": 0, "rejoins": 0, "purchase_windows": 0, "failures": 0}
+        self.spend: dict[str, float] = {}
+        self.learned: dict = {}            # e.g. hover offsets per machine
+        self.load()
+
+    # --------------------------------------------------------- persistence
+    def load(self):
+        if not os.path.exists(self.path):
+            return
+        try:
+            with open(self.path) as f:
+                d = json.load(f)
+        except Exception:
+            return
+        for m in MACHINES:
+            s = d.get("slots", {}).get(m)
+            if isinstance(s, list) and len(s) == self.n:
+                self.slots[m] = s
+        self.stats.update(d.get("stats", {}))
+        self.spend = d.get("spend", {})
+        self.learned = d.get("learned", {})
+
+    def save(self):
+        tmp = self.path + ".tmp"
+        with open(tmp, "w") as f:
+            json.dump({"slots": self.slots, "stats": self.stats, "spend": self.spend,
+                       "learned": self.learned, "saved_at": time.time()}, f, indent=1)
+        os.replace(tmp, self.path)
+
+    # -------------------------------------------------------------- queries
+    def free_count(self, machine: str, now: float | None = None) -> int:
+        now = now or time.time()
+        return sum(1 for r in self.slots[machine] if r is not None and r + self.margin <= now)
+
+    def unknown_count(self, machine: str) -> int:
+        return sum(1 for r in self.slots[machine] if r is None)
+
+    def wanted(self, now: float | None = None) -> list[Food]:
+        """Foods worth fetching right now (a free or unknown machine), best first."""
+        now = now or time.time()
+        out = [f for f in FOODS.values()
+               if self.free_count(f.machine, now) > 0 or self.unknown_count(f.machine) > 0]
+        return sorted(out, key=lambda f: f.priority)
+
+    def next_event(self, now: float | None = None) -> tuple[float, Food] | None:
+        """Earliest time any machine becomes free, and which food it needs."""
+        now = now or time.time()
+        best = None
+        for f in FOODS.values():
+            for r in self.slots[f.machine]:
+                if r is None:
+                    return now, f
+                t = r + self.margin
+                if best is None or t < best[0]:
+                    best = (t, f)
+        return best
+
+    def next_ready(self, machine: str, now: float | None = None) -> float:
+        """When the next machine of this type frees up (now if free/unknown)."""
+        now = now or time.time()
+        best = None
+        for r in self.slots[machine]:
+            if r is None:
+                return now
+            t = r + self.margin
+            best = t if best is None else min(best, t)
+        return max(now, best if best is not None else now)
+
+    def soon(self, within_s: float, now: float | None = None) -> list[Food]:
+        """Foods whose machine frees up within the window (for pre-rolling)."""
+        now = now or time.time()
+        out = [f for f in FOODS.values()
+               if any(r is not None and now < r + self.margin <= now + within_s for r in self.slots[f.machine])]
+        return sorted(out, key=lambda f: min(r for r in self.slots[f.machine] if r is not None))
+
+    # -------------------------------------------------------------- updates
+    def started(self, machine: str, ready_at: float, now: float | None = None):
+        """A machine of this type was just started; fill the best slot."""
+        now = now or time.time()
+        s = self.slots[machine]
+        free = [i for i, r in enumerate(s) if r is not None and r + self.margin <= now]
+        unk = [i for i, r in enumerate(s) if r is None]
+        if free:
+            i = min(free, key=lambda i: s[i])
+        elif unk:
+            i = unk[0]
+        else:  # inconsistent (we thought all were busy): replace the earliest
+            i = min(range(len(s)), key=lambda i: s[i])
+        s[i] = ready_at
+        self.save()
+
+    def observe(self, machine: str, timers_s: list[int], free_signs: int, now: float | None = None,
+                complete: bool = False):
+        """Replace slots with what was read on screen.
+
+        ``complete`` -- every machine of this type was visible, so slots not
+        accounted for are unknown rather than kept from the old state.
+        """
+        now = now or time.time()
+        timers = sorted(timers_s)[: self.n]
+        frees = min(free_signs, self.n - len(timers))
+        new: list[float | None] = [now + t for t in timers] + [now - self.margin] * frees
+        if len(new) < self.n:
+            if complete:
+                new += [None] * (self.n - len(new))
+            else:
+                # keep previously known values we did not contradict
+                old = sorted([r for r in self.slots[machine] if r is not None and r > now])
+                for r in old:
+                    if len(new) >= self.n:
+                        break
+                    if all(abs(r - x) > 20 for x in new if x is not None):
+                        new.append(r)
+                new += [None] * (self.n - len(new))
+        self.slots[machine] = new
+        self.save()
+
+    def presume_busy(self, machine: str, recheck_s: float, now: float | None = None):
+        """Tried to deliver but no free machine was visible."""
+        now = now or time.time()
+        s = self.slots[machine]
+        for i, r in enumerate(s):
+            if r is None or r + self.margin <= now:
+                s[i] = now + recheck_s
+        self.save()
+
+    # ----------------------------------------------------------- bookkeeping
+    def count(self, key: str, food: str | None = None, n: int = 1):
+        if food:
+            self.stats["delivered"][food] = self.stats["delivered"].get(food, 0) + n
+        else:
+            self.stats[key] = self.stats.get(key, 0) + n
+        self.save()
+
+    def spent_today(self) -> float:
+        return float(self.spend.get(date.today().isoformat(), 0.0))
+
+    def add_spend(self, usd: float):
+        k = date.today().isoformat()
+        self.spend[k] = round(self.spend.get(k, 0.0) + usd, 6)
+        self.save()
+
+    def summary(self, now: float | None = None) -> str:
+        now = now or time.time()
+        parts = []
+        for m in MACHINES:
+            vals = []
+            for r in self.slots[m]:
+                if r is None:
+                    vals.append("?")
+                elif r + self.margin <= now:
+                    vals.append("FREE")
+                else:
+                    vals.append(f"{int(r - now) // 60}m")
+            parts.append(f"{m}: " + ",".join(vals))
+        return " | ".join(parts)

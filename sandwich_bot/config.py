@@ -1,0 +1,142 @@
+"""All tunable numbers in one place.
+
+Screen positions are *normalised* (0..1 of the full screen) so they do not
+depend on the capture resolution. Values measured from the user's recordings
+(3024x1964 fullscreen Roblox, Classic camera). Anything here can be overridden
+by a ``config.json`` file in the project root (same keys, nested dicts merge).
+"""
+from __future__ import annotations
+
+import copy
+import json
+import os
+from dataclasses import dataclass
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+@dataclass(frozen=True)
+class Food:
+    key: str            # short id
+    name: str           # exact label text
+    machine: str        # toaster | pan | board
+    floor: str          # ground | top
+    cook_s: int         # timer start value in seconds
+    price: str          # label price text
+    start_sign: str     # sign text after Insert
+    income_bps: float   # income added (B/s) -- only used for tie-breaking/logs
+    priority: int       # lower = preferred when several are wanted
+
+
+FOODS: dict[str, Food] = {
+    "kiwi": Food("kiwi", "Kiwi", "board", "top", 105 * 60, "$20.5T", "CLICK KNIFE", 1.17, 0),
+    "raspberry": Food("raspberry", "Raspberry", "pan", "ground", 120 * 60, "$23.5T", "CLICK KNOB", 1.35, 1),
+    "strudel": Food("strudel", "Toaster Strudel", "toaster", "ground", 90 * 60, "$17T", "CLICK LEVER", 1.0, 2),
+}
+FOOD_BY_MACHINE = {f.machine: f for f in FOODS.values()}
+
+DEFAULTS: dict = {
+    "machines_per_type": 5,
+    # ---------------------------------------------------------------- screen
+    "screen": {
+        # Roblox GUI buttons (top bar)
+        "home_btn": [0.650, 0.075],
+        "floor_btn": [0.500, 0.075],
+        "floor_btn_roi": [0.475, 0.035, 0.525, 0.115],
+        "home_btn_roi": [0.585, 0.045, 0.715, 0.105],
+        # where the character stands on screen in Classic camera (feet)
+        "char_anchor": [0.500, 0.600],
+        # lever label (Name / Rarity / Price) search area in the Home view
+        "label_roi": [0.28, 0.08, 0.72, 0.40],
+        # Trash button (only visible while holding food)
+        "trash_roi": [0.43, 0.915, 0.57, 0.985],
+        # band holding the ground machine screens in the Home view
+        "ground_timer_band": [0.0, 0.24, 0.885, 0.42],
+        # never click inside these (paid buttons, Trash, Roblox menu)
+        "no_click": [
+            [0.885, 0.15, 1.00, 0.75],   # right-side Robux/2X Money buttons
+            [0.42, 0.90, 0.58, 1.00],    # Trash
+            [0.00, 0.00, 0.15, 0.11],    # Roblox menu / chat / settings
+            [0.00, 0.88, 0.25, 1.00],    # money counter (harmless, keep clear)
+        ],
+    },
+    # ---------------------------------------------------------- colours (HSV, OpenCV 0..180)
+    "highlight_hsv": {
+        "toaster": [[64, 45, 70], [80, 140, 165]],
+        "pan": [[72, 100, 35], [90, 200, 110]],
+        "board": [[25, 120, 160], [38, 200, 235]],
+    },
+    "highlight_min_area_frac": 0.0006,   # of screen area (≈3.5k px at 3024x1964)
+    "hover_hsv": [[45, 90, 70], [85, 255, 255]],
+    "hover_min_delta_frac": 0.00008,     # green pixels gained when hovering a part
+    # ---------------------------------------------------------------- timing
+    "timing": {
+        "lever_hold_s": 0.35,
+        "label_poll_s": 0.08,
+        "label_wait_s": 1.2,
+        "max_pulls": 300,
+        "after_home_s": 1.0,
+        "after_floor_s": 1.2,
+        "ready_margin_s": 3,
+        "lead_time_s": 45,
+        "preroll_window_s": 300,
+        "anti_afk_every_s": 480,
+        "safety_check_every_s": 30,
+        "unknown_recheck_s": 300,
+    },
+    # ----------------------------------------------------------------- servo
+    "servo": {
+        "tol_x": 0.04,
+        "tol_y": 0.05,
+        "min_ms": 70,
+        "max_ms": 380,
+        "max_steps": 40,
+        "rotate_key_ms": 350,
+    },
+    # ---------------------------------------------------------------- rescue
+    "rescue": {
+        "enabled": True,
+        "daily_cap_usd": 1.00,
+    },
+    # how the camera is turned: "keys" (Left/Right arrows) or "drag" (right mouse drag)
+    "rotate_method": "keys",
+    "rotate_drag_pts": 120,
+    "roblox": {
+        "place_id": 139546619723000,
+        "private_server_name": "icefall's server",
+    },
+}
+
+
+def _merge(base: dict, over: dict) -> dict:
+    out = copy.deepcopy(base)
+    for k, v in over.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = _merge(out[k], v)
+        else:
+            out[k] = v
+    return out
+
+
+def load(path: str | None = None) -> dict:
+    path = path or os.path.join(ROOT, "config.json")
+    cfg = copy.deepcopy(DEFAULTS)
+    if os.path.exists(path):
+        with open(path) as f:
+            cfg = _merge(cfg, json.load(f))
+    return cfg
+
+
+def load_env() -> dict[str, str]:
+    """Read KEY=VALUE pairs from .env without exporting them globally."""
+    env: dict[str, str] = {}
+    p = os.path.join(ROOT, ".env")
+    if os.path.exists(p):
+        with open(p) as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                k, v = line.split("=", 1)
+                env[k.strip()] = v.strip().strip('"').strip("'")
+    return env

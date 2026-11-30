@@ -1,0 +1,14 @@
+# secrets
+.env
+# big recordings / screenshots
+data/
+# runtime
+.venv/
+state.json
+logs/
+*.log
+__pycache__/
+.pytest_cache/
+.DS_Store
+debug/
+tests/fixtures/

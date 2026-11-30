@@ -1,0 +1,605 @@
+"""Game actions built on perception + guarded inputs.
+
+Every action re-reads the screen before acting. Nothing here can press E on
+anything but the whitelisted prompts, and a purchase window is only ever
+closed with its X (or input stops entirely).
+"""
+from __future__ import annotations
+
+import logging
+import math
+import time
+
+from . import roblox
+from . import textmatch as tm
+from . import vision as V
+from .capture import Frame, snap
+from .config import FOODS, Food
+from .inputs import Controller, Inputs
+from .notify import notify
+from .scheduler import Scheduler
+
+log = logging.getLogger("bot.game")
+
+
+class NeedRecovery(Exception):
+    """Something unexpected: go Home / reconnect / rejoin, then retry."""
+
+
+class NoFreeMachine(Exception):
+    """Holding food but no empty machine of that type could be found."""
+
+
+class Game:
+    def __init__(self, cfg: dict, inputs: Inputs, ctl: Controller, sched: Scheduler, env: dict,
+                 rescue=None, debug_dir: str | None = None):
+        self.cfg = cfg
+        self.inp = inputs
+        self.ctl = ctl
+        self.sched = sched
+        self.env = env
+        self.rescue = rescue
+        self.debug_dir = debug_dir
+        self.T = cfg["timing"]
+        self.S = cfg["screen"]
+        self.anchor = tuple(self.S["char_anchor"])
+        self.private_failures = 0
+        self.last_input_time = time.time()
+
+    # ---------------------------------------------------------------- basics
+    def snap(self) -> Frame:
+        return snap()
+
+    def sleep(self, s: float):
+        """Interruptible sleep (pause/stop take effect within ~50 ms)."""
+        end = time.time() + s
+        while time.time() < end:
+            self.ctl.check()
+            time.sleep(min(0.05, max(0.0, end - time.time())))
+
+    def px_to_pts(self, fr: Frame, x: float, y: float) -> tuple[float, float]:
+        return self.inp.to_points(x, y, fr.W, fr.H)
+
+    def save_debug(self, fr: Frame, tag: str):
+        if not self.debug_dir:
+            return
+        import os
+        import cv2
+        os.makedirs(self.debug_dir, exist_ok=True)
+        p = os.path.join(self.debug_dir, f"{time.strftime('%Y%m%d-%H%M%S')}_{tag}.jpg")
+        cv2.imwrite(p, cv2.resize(fr.img, (fr.W // 2, fr.H // 2)), [cv2.IMWRITE_JPEG_QUALITY, 70])
+        log.info("saved debug frame %s", p)
+
+    # ---------------------------------------------------------------- safety
+    def guard(self, fr: Frame | None = None) -> Frame:
+        """Handle purchase windows / disconnects before doing anything else."""
+        fr = fr or self.snap()
+        pw = V.purchase_window(fr)
+        if pw is not None:
+            self.close_purchase(fr, pw)
+            raise NeedRecovery("purchase window was open (closed with X)")
+        if V.disconnected(fr):
+            raise NeedRecovery("disconnected")
+        return fr
+
+    def close_purchase(self, fr: Frame, pw: V.PurchaseWindow):
+        """The ONLY interaction ever allowed with a purchase window: its X."""
+        self.sched.count("purchase_windows")
+        self.save_debug(fr, "purchase_window")
+        for attempt in range(3):
+            if pw is None:
+                notify("A Robux purchase window opened and was closed with its X. No purchase was made.")
+                return
+            if pw.x_point is None:
+                self.ctl.stop("purchase window open but its X could not be located safely -- "
+                              "close it yourself (click the X, NOT Buy)")
+                notify("STOPPED: a Robux purchase window is open and the bot could not find its X. "
+                       "Close it yourself with the X (never Buy).")
+                self.ctl.check()
+            xp, yp = self.px_to_pts(fr, *pw.x_point)
+            log.warning("closing purchase window via X at %s (attempt %d)", pw.x_point, attempt + 1)
+            self.inp.click(xp, yp)
+            self.inp.move(self.inp.Wp * 0.5, self.inp.Hp * 0.85)  # park cursor away from the dialog
+            time.sleep(1.0)
+            fr = self.snap()
+            pw = V.purchase_window(fr)
+        if pw is not None:
+            self.ctl.stop("purchase window would not close")
+            notify("STOPPED: a Robux purchase window would not close. Close it yourself with the X.")
+            self.ctl.check()
+        notify("A Robux purchase window opened and was closed with its X. No purchase was made.")
+
+    # ---------------------------------------------------------------- prompts
+    def press_e(self, expected: str, *, food: Food | None = None) -> bool:
+        """Press E only if the visible prompt is exactly the expected action."""
+        fr = self.snap()
+        pw = V.purchase_window(fr)
+        if pw is not None:
+            self.close_purchase(fr, pw)
+            raise NeedRecovery("purchase window was open")
+        p = V.find_prompt(fr)
+        if p is None:
+            return False
+        if p.forbidden or p.action != expected:
+            if p.forbidden or p.raw:
+                log.info("refused E: saw %r (wanted %r)", p, expected)
+            return False
+        if expected == "Buy Food":
+            if V.holding_food(fr):
+                log.info("refused Buy: already holding food (would replace it)")
+                return False
+            got, _ = tm.match_food(p.obj)
+            if food is None or got != food.key:
+                log.info("refused Buy: prompt object %r is not %s", p.obj, food.name if food else None)
+                return False
+        hold = self.T["lever_hold_s"] if expected == "Pull Lever" else 0.06
+        self.inp.tap("e", hold_s=hold)
+        self.last_input_time = time.time()
+        return True
+
+    # ----------------------------------------------------------- navigation
+    def ensure_focus(self):
+        if not roblox.frontmost_is_roblox():
+            roblox.focus()
+            if not roblox.frontmost_is_roblox():
+                raise NeedRecovery("could not bring Roblox to the front")
+
+    def home(self) -> Frame:
+        """Teleport to the lever; verified by the 'Pull Lever' prompt."""
+        for attempt in range(4):
+            self.ensure_focus()
+            fr = self.guard()
+            if not V.in_game(fr):
+                raise NeedRecovery("not in game")
+            self.inp.click_norm(*self.S["home_btn"])
+            self.inp.move(self.inp.Wp * 0.5, self.inp.Hp * 0.85)   # cursor out of the way
+            self.sleep(self.T["after_home_s"])
+            fr = self.guard()
+            p = V.find_prompt(fr)
+            if p and p.action == "Pull Lever":
+                return fr
+            # the prompt can take a moment to appear after the teleport
+            self.sleep(0.6)
+            fr = self.snap()
+            p = V.find_prompt(fr)
+            if p and p.action == "Pull Lever":
+                return fr
+            log.info("home: no Pull Lever prompt yet (attempt %d) %s", attempt + 1, p)
+        raise NeedRecovery("Home did not reach the lever")
+
+    def go_up(self) -> Frame:
+        fr = self.guard()
+        if V.floor(fr) == "top":
+            return fr
+        for attempt in range(3):
+            self.inp.click_norm(*self.S["floor_btn"])
+            self.inp.move(self.inp.Wp * 0.5, self.inp.Hp * 0.85)
+            self.sleep(self.T["after_floor_s"])
+            fr = self.guard()
+            if V.floor(fr) == "top":
+                return fr
+        raise NeedRecovery("could not go to the top floor")
+
+    def rotate(self, direction: int = 1):
+        """Turn the camera ~45° (arrow keys; right-drag fallback via config)."""
+        if self.cfg.get("rotate_method", "keys") == "drag":
+            self.inp.right_drag(self.cfg.get("rotate_drag_pts", 120) * direction)
+        else:
+            self.inp.hold(["right" if direction > 0 else "left"], self.cfg["servo"]["rotate_key_ms"] / 1000)
+        self.sleep(0.15)
+
+    def servo(self, locate, arrived, *, max_steps: int | None = None, search_rotations: int = 8):
+        """Walk until ``arrived(frame)``; steer towards ``locate(frame)`` -> (nx, ny)."""
+        sv = self.cfg["servo"]
+        max_steps = max_steps or sv["max_steps"]
+        ax, ay = self.anchor
+        last = None
+        stuck = 0
+        rotations = 0
+        for step in range(max_steps):
+            fr = self.snap()
+            if V.purchase_window(fr):
+                self.guard(fr)
+            if arrived(fr):
+                return fr
+            tgt = locate(fr)
+            if tgt is None:
+                if rotations >= search_rotations:
+                    return None
+                rotations += 1
+                self.rotate(1)
+                continue
+            dx, dy = tgt[0] - ax, tgt[1] - ay
+            keys = []
+            if dx > sv["tol_x"]:
+                keys.append("d")
+            elif dx < -sv["tol_x"]:
+                keys.append("a")
+            if dy < -sv["tol_y"]:
+                keys.append("w")
+            elif dy > sv["tol_y"]:
+                keys.append("s")
+            if not keys:
+                keys = ["w"]
+            dist = math.hypot(dx, dy)
+            ms = max(sv["min_ms"], min(sv["max_ms"], sv["min_ms"] + dist * 1100))
+            self.inp.hold(keys, ms / 1000)
+            self.last_input_time = time.time()
+            if last is not None and math.hypot(tgt[0] - last[0], tgt[1] - last[1]) < 0.004:
+                stuck += 1
+            else:
+                stuck = 0
+            if stuck >= 3:
+                log.info("servo: stuck, side-stepping")
+                self.inp.hold(["s"], 0.2)
+                self.inp.hold(["a" if step % 2 else "d"], 0.35)
+                stuck = 0
+            last = tgt
+        return None
+
+    # ------------------------------------------------------------- the lever
+    def roll(self, wanted: set[str], max_pulls: int | None = None) -> str | None:
+        """Pull the lever until a wanted target sits on the pedestal."""
+        max_pulls = max_pulls or self.T["max_pulls"]
+        fr = self.snap()
+        p = V.find_prompt(fr)
+        if not (p and p.action == "Pull Lever"):
+            fr = self.home()
+        # something good may already be waiting (pre-roll)
+        lab = V.read_label(fr)
+        if lab and lab.food in wanted and lab.confident:
+            self.sleep(0.15)
+            lab2 = V.read_label(self.snap())
+            if lab2 and lab2.food == lab.food:
+                log.info("pedestal already has %s", lab.food)
+                return lab.food
+        prev_name = lab.name if lab else None
+        pulls = 0
+        while pulls < max_pulls:
+            if pulls and pulls % 20 == 0:
+                self.guard()
+            if not self.press_e("Pull Lever"):
+                self.sleep(0.25)
+                fr = self.snap()
+                p = V.find_prompt(fr)
+                if not (p and p.action == "Pull Lever"):
+                    self.home()
+                continue
+            pulls += 1
+            self.sched.stats["pulls"] = self.sched.stats.get("pulls", 0) + 1
+            t0 = time.time()
+            confirm = None
+            while time.time() - t0 < self.T["label_wait_s"]:
+                time.sleep(self.T["label_poll_s"])
+                lab = V.read_label(self.snap())
+                if lab is None:
+                    continue
+                age = time.time() - t0
+                # a label identical to the previous one this early is stale
+                if lab.name == prev_name and age < 0.9:
+                    continue
+                if age < 0.3:
+                    continue
+                if lab.food in wanted and lab.confident:
+                    if confirm == lab.food:
+                        log.info("rolled %s after %d pulls", lab.food, pulls)
+                        self.sched.save()
+                        return lab.food
+                    confirm = lab.food
+                    continue
+                if lab.food is None and lab.rarity:
+                    prev_name = lab.name
+                    break
+            else:
+                prev_name = None
+        self.sched.save()
+        log.warning("no wanted food after %d pulls", pulls)
+        return None
+
+    def buy(self, food: Food) -> bool:
+        """Step onto the pedestal and buy the food (only if not holding)."""
+        for i in range(14):
+            fr = self.snap()
+            if V.holding_food(fr):
+                return True
+            p = V.find_prompt(fr)
+            if p and p.action == "Buy Food":
+                got, _ = tm.match_food(p.obj)
+                if got != food.key:
+                    log.warning("pedestal holds %r, not %s", p.obj, food.name)
+                    return False
+                if self.press_e("Buy Food", food=food):
+                    for _ in range(10):
+                        self.sleep(0.2)
+                        if V.holding_food(self.snap()):
+                            log.info("bought %s", food.name)
+                            return True
+                continue
+            self.inp.hold(["w"], 0.14)
+        log.warning("could not buy %s", food.name)
+        return False
+
+    def collect(self) -> bool:
+        """Walk onto the green Collect pad behind the pedestal."""
+        fr = self.snap()
+        c = V.find_collect(fr)
+        before = c.value if c else None
+
+        def locate(f: Frame):
+            cc = V.find_collect(f)
+            if cc is None:
+                return None
+            return cc.x / f.W, cc.y / f.H + 0.12
+
+        def arrived(f: Frame):
+            cc = V.find_collect(f)
+            if cc is None or cc.value is None:
+                return False
+            return cc.value == 0 or (before is not None and before > 0 and cc.value < before * 0.05)
+
+        got = self.servo(locate, arrived, max_steps=14, search_rotations=0)
+        if got is not None:
+            self.sched.count("collects")
+            log.info("collected (was %s)", f"{before:.3g}" if before else "?")
+            return True
+        log.info("collect: pad not confirmed (value before %s)", before)
+        return False
+
+    # ------------------------------------------------------------ delivering
+    def deliver(self, food: Food) -> float:
+        """Carry the held food into an empty machine and start it. Returns ready_at."""
+        if food.floor == "top":
+            self.go_up()
+        ax, ay = self.anchor
+
+        def locate(f: Frame):
+            ts = V.machine_targets(f, food.machine, self.cfg)
+            if not ts:
+                return None
+            best = min(ts, key=lambda t: (not t.has_sign,
+                                          math.hypot(t.blob.cx / f.W - ax, t.blob.cy / f.H - ay)))
+            b = best.blob
+            return b.cx / f.W, (b.y1 - 0.25 * (b.y1 - b.y0)) / f.H
+
+        def arrived(f: Frame):
+            p = V.find_prompt(f)
+            return bool(p and p.action == "Insert")
+
+        fr = self.servo(locate, arrived)
+        if fr is None:
+            if not V.machine_targets(self.snap(), food.machine, self.cfg):
+                raise NoFreeMachine(food.machine)
+            raise NeedRecovery(f"could not reach an empty {food.machine}")
+        if not self.press_e("Insert"):
+            raise NeedRecovery("Insert prompt vanished")
+        self.sleep(0.6)
+        fr = self.snap()
+        if V.holding_food(fr):
+            raise NeedRecovery("still holding food after Insert")
+        ready_at = self.activate(food)
+        self.sched.started(food.machine, ready_at)
+        self.sched.count("delivered", food=food.key)
+        log.info("started %s -> ready in %d min | %s", food.name, int((ready_at - time.time()) / 60),
+                 self.sched.summary())
+        return ready_at
+
+    def _find_sign(self, fr: Frame, text: str):
+        hits = [b for b in fr.text if tm.ratio(b.text, text) >= 0.7]
+        if not hits:
+            hits = [b for b in fr.ocr((0, 0.11, 0.885, 0.9)) if tm.ratio(b.text, text) >= 0.7]
+        return max(hits, key=lambda b: b.h) if hits else None
+
+    def _read_started_timer(self, fr: Frame, near, food: Food) -> int | None:
+        if near is not None:
+            h = max(near.h, 20)
+            roi = ((near.cx - 6 * h) / fr.W, (near.cy - 3 * h) / fr.H, (near.cx + 6 * h) / fr.W, (near.cy + 3 * h) / fr.H)
+            signs = V.read_signs(fr, tuple(max(0.0, min(1.0, v)) for v in roi))
+        else:
+            signs = V.read_signs(fr, (0, 0.11, 0.885, 0.9))
+        good = [s.seconds for s in signs if s.seconds is not None and food.cook_s - 120 <= s.seconds <= food.cook_s]
+        return max(good) if good else None
+
+    def activate(self, food: Food) -> float:
+        """Click the machine's start part (lever/knob/knife) and confirm the timer."""
+        fr = self.snap()
+        sign = self._find_sign(fr, food.start_sign)
+        if sign is None:
+            # maybe it already started (e.g. second click attempt)
+            s = self._read_started_timer(fr, None, food)
+            if s is not None:
+                return time.time() + s
+            raise NeedRecovery(f"no '{food.start_sign}' sign after Insert")
+        h = max(sign.h, 30.0)
+        # prior offsets (in sign heights) measured from the recordings, then learned ones
+        prior = {"toaster": (0.2, -3.5), "pan": (-2.9, 5.6), "board": (0.3, 5.9)}[food.machine]
+        learned = self.sched.learned.get(f"hover_{food.machine}")
+        seeds = ([tuple(learned)] if learned else []) + [prior]
+        cands: list[tuple[float, float]] = []
+        for (ox, oy) in seeds:
+            for r in range(0, 6):
+                for dxu in range(-r, r + 1):
+                    for dyu in range(-r, r + 1):
+                        if max(abs(dxu), abs(dyu)) != r:
+                            continue
+                        cands.append((ox + dxu * 0.8, oy + dyu * 0.8))
+        seen = set()
+        cands = [c for c in cands if not (c in seen or seen.add(c))]
+        win = int(2.5 * h)
+        for (ux, uy) in cands[:140]:
+            x, y = sign.cx + ux * h, sign.cy + uy * h
+            nx, ny = x / fr.W, y / fr.H
+            if not (0.02 < nx < 0.88 and 0.12 < ny < 0.9) or self.inp.in_no_click(nx, ny):
+                continue
+            x0, y0, x1, y1 = int(max(0, x - win)), int(max(0, y - win)), int(min(fr.W, x + win)), int(min(fr.H, y + win))
+            base = V.hover_green(self.snap().img[y0:y1, x0:x1], self.cfg)
+            xp, yp = self.px_to_pts(fr, x, y)
+            self.inp.move(xp, yp)
+            time.sleep(0.09)
+            after = V.hover_green(self.snap().img[y0:y1, x0:x1], self.cfg)
+            if after - base >= max(400, self.cfg["hover_min_delta_frac"] * fr.W * fr.H):
+                log.info("hover hit for %s at offset (%.1f, %.1f) [+%d green px]", food.machine, ux, uy, after - base)
+                # final safety: no purchase window, then click
+                self.guard()
+                self.inp.click(xp, yp)
+                self.inp.move(self.inp.Wp * 0.5, self.inp.Hp * 0.85)
+                self.sleep(0.9)
+                fr2 = self.snap()
+                s = self._read_started_timer(fr2, sign, food)
+                if s is None:
+                    self.sleep(0.8)
+                    fr2 = self.snap()
+                    s = self._read_started_timer(fr2, sign, food)
+                if s is not None:
+                    self.sched.learned[f"hover_{food.machine}"] = [round(ux, 2), round(uy, 2)]
+                    self.sched.save()
+                    return time.time() + s
+                if self._find_sign(fr2, food.start_sign) is None:
+                    # sign gone, timer unreadable: assume it started now
+                    self.sched.learned[f"hover_{food.machine}"] = [round(ux, 2), round(uy, 2)]
+                    return time.time() + food.cook_s
+                fr = fr2
+        self.inp.move(self.inp.Wp * 0.5, self.inp.Hp * 0.85)
+        raise NeedRecovery(f"could not find the {food.start_sign.split()[-1].lower()} to click")
+
+    # ----------------------------------------------------------- scanning
+    def scan_ground(self) -> None:
+        """Read toaster + pan timers from the Home view."""
+        fr = self.home()
+        signs = V.read_signs(fr, tuple(self.S["ground_timer_band"]))
+        c = V.find_collect(fr)
+        mid = c.x if c else fr.W * 0.47
+        toasters = [s for s in signs if s.x < mid]
+        pans = [s for s in signs if s.x >= mid]
+        for machine, ss in (("toaster", toasters), ("pan", pans)):
+            timers = [s.seconds for s in ss if s.seconds is not None]
+            frees = sum(1 for s in ss if s.seconds is None)
+            self.sched.observe(machine, timers, frees)
+        log.info("ground scan: %s", self.sched.summary())
+
+    def scan_top(self) -> None:
+        """Go up, turn the camera a full circle, collect distinct board timers."""
+        self.go_up()
+        seen: list[tuple[float, int]] = []   # (time read, seconds) -> ready_at
+        frees = 0   # most 'PLACE FOOD' signs visible in any single view (a safe lower bound)
+        for i in range(9):
+            fr = self.snap()
+            in_view = 0
+            for s in V.read_signs(fr, (0, 0.12, 0.885, 0.85)):
+                if s.seconds is None:
+                    in_view += 1
+                else:
+                    seen.append((fr.ts, s.seconds))
+            frees = max(frees, in_view)
+            self.rotate(1)
+        ready = sorted(t + s for t, s in seen)
+        distinct: list[float] = []
+        for r in ready:
+            if all(abs(r - d) > 8 for d in distinct):
+                distinct.append(r)
+        now = time.time()
+        timers = [int(r - now) for r in distinct if r > now][: self.sched.n]
+        # boards never seen stay 'unknown' (None) -- never assumed free
+        self.sched.observe("board", timers, frees, complete=True)
+        log.info("top scan: %s", self.sched.summary())
+        self.home()
+
+    # ------------------------------------------------------------- recovery
+    def wait_in_game(self, timeout: float) -> bool:
+        end = time.time() + timeout
+        while time.time() < end:
+            self.ctl.check()
+            fr = self.snap()
+            if V.purchase_window(fr):
+                self.guard(fr)
+            if V.in_game(fr):
+                return True
+            time.sleep(2)
+        return False
+
+    def recover(self, why: str) -> None:
+        """Get back to a known state: in game, at the lever."""
+        log.warning("recovering: %s", why)
+        fr = self.snap()
+        pw = V.purchase_window(fr)
+        if pw:
+            self.close_purchase(fr, pw)
+            fr = self.snap()
+        dc = V.disconnected(fr)
+        if dc and dc.reconnect is not None:
+            log.warning("disconnected (%s) -> Reconnect", dc.text)
+            self.ensure_focus()
+            xp, yp = self.px_to_pts(fr, dc.reconnect.cx, dc.reconnect.cy)
+            self.inp.click(xp, yp)
+            if self.wait_in_game(90):
+                self.sched.count("rejoins")
+                self.sleep(4)  # let the mic toast clear
+                self.home()
+                return
+        if roblox.is_running():
+            # a toast (e.g. the microphone notice) can hide the HUD for a few seconds
+            if not roblox.frontmost_is_roblox():
+                roblox.focus()
+            if V.in_game(fr) or self.wait_in_game(15):
+                self.ensure_focus()
+                self.home()
+                return
+        if roblox.is_running() and V.loading_screen(fr):
+            if self.wait_in_game(60):
+                self.sleep(4)
+                self.home()
+                return
+        self.rejoin()
+
+    def rejoin(self) -> None:
+        link = self.env.get("ROBLOX_SERVER_LINK", "")
+        private = roblox.deep_link_private(link) if link else None
+        use_public = private is None or self.private_failures >= 3
+        url = roblox.deep_link_public(self.cfg["roblox"]["place_id"]) if use_public else private
+        log.warning("rejoining (%s)", "PUBLIC server" if use_public else "private server")
+        if roblox.is_running():
+            roblox.quit_app()
+        roblox.open_url(url)
+        ok = self.wait_in_game(150)
+        if ok:
+            self.sched.count("rejoins")
+            if use_public and private:
+                notify("Could not join the private server 3 times; playing on a public server instead.")
+            self.private_failures = 0 if not use_public else self.private_failures
+            roblox.focus()
+            self.sleep(5)  # mic toast
+            self.home()
+            return
+        if not use_public:
+            self.private_failures += 1
+        raise NeedRecovery("rejoin timed out")
+
+    def identify_held(self) -> Food | None:
+        """After a restart we may be holding something: the green highlight
+        type tells which food it is (only matching machines light up)."""
+        fr = self.home()
+        for f in FOODS.values():
+            if f.floor == "ground" and V.machine_targets(fr, f.machine, self.cfg):
+                return f
+        return FOODS["kiwi"]  # only boards are upstairs; deliver() will verify
+
+    def dry_roll(self, pulls: int) -> dict[str, int]:
+        """Pull the lever N times WITHOUT buying; log every label read."""
+        self.home()
+        counts: dict[str, int] = {}
+        for i in range(pulls):
+            if not self.press_e("Pull Lever"):
+                self.home()
+                continue
+            self.sleep(0.75)
+            lab = V.read_label(self.snap())
+            name = (lab.food or lab.name) if lab else "(no label)"
+            counts[name] = counts.get(name, 0) + 1
+            log.info("dry-run pull %d: %s", i + 1, lab)
+        return counts
+
+    def anti_afk(self):
+        """Tiny movement so Roblox's 20-minute idle kick never fires (no Space)."""
+        self.ensure_focus()
+        self.inp.hold(["w"], 0.08)
+        self.inp.hold(["s"], 0.08)
+        self.last_input_time = time.time()

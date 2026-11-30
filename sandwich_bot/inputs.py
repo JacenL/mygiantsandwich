@@ -1,0 +1,298 @@
+"""Keyboard/mouse output (tagged CGEvents) and real-user-input monitoring.
+
+Safety properties enforced here, independent of any game logic:
+  * Enter/Return/Space/Escape and any modifier combos are never sent.
+  * Clicks inside the configured no-click rectangles are refused.
+  * Every synthetic event carries a magic tag so the monitor can tell the
+    user's own keyboard/trackpad input apart and pause the bot instantly.
+  * While paused or stopped, every output call raises instead of acting.
+"""
+from __future__ import annotations
+
+import logging
+import threading
+import time
+
+import Quartz
+
+log = logging.getLogger("bot.input")
+
+MAGIC = 0x5341_4E44  # 'SAND' -- stamped into kCGEventSourceUserData
+
+KEY = {
+    "a": 0, "s": 1, "d": 2, "w": 13, "e": 14, "i": 34, "o": 31,
+    "left": 123, "right": 124, "down": 125, "up": 126,
+    "pageup": 116, "pagedown": 121,
+}
+F8, F9 = 100, 101
+# never sent under any circumstances (Enter could confirm a Buy button, Space
+# can activate focused GUI buttons, Escape opens menus)
+FORBIDDEN_KEYCODES = {36, 76, 52, 49, 53}
+
+
+class Paused(Exception):
+    """Raised by any output call while the bot is paused."""
+
+
+class NotFocused(Exception):
+    """Roblox is not the frontmost app; nothing was sent."""
+
+
+class Stopped(Exception):
+    """Raised by any output call after a hard stop (F9 / safety stop)."""
+
+
+class Controller:
+    """Pause/stop state shared between the monitor thread and the bot."""
+
+    def __init__(self):
+        self.paused = threading.Event()
+        self.stopped = threading.Event()
+        self.reason = ""
+        self.on_change = None  # callback(str)
+
+    def pause(self, why: str):
+        if not self.paused.is_set():
+            self.reason = why
+            self.paused.set()
+            log.warning("PAUSED: %s", why)
+            if self.on_change:
+                self.on_change(f"paused: {why}")
+
+    def resume(self):
+        if self.paused.is_set():
+            self.paused.clear()
+            log.warning("RESUMED")
+            if self.on_change:
+                self.on_change("resumed")
+
+    def stop(self, why: str):
+        self.reason = why
+        self.stopped.set()
+        log.error("STOPPED: %s", why)
+        if self.on_change:
+            self.on_change(f"stopped: {why}")
+
+    def check(self):
+        if self.stopped.is_set():
+            raise Stopped(self.reason)
+        if self.paused.is_set():
+            raise Paused(self.reason)
+
+
+class Inputs:
+    def __init__(self, controller: Controller, screen_pts: tuple[float, float], no_click: list, dry: bool = False):
+        self.ctl = controller
+        self.Wp, self.Hp = screen_pts
+        self.no_click = no_click
+        self.dry = dry                   # dry=True: log only, post nothing (tests)
+        self._src = Quartz.CGEventSourceCreate(Quartz.kCGEventSourceStateHIDSystemState)
+        self._held: set[int] = set()
+        self.last_post = 0.0
+        self.posted: list[tuple] = []    # record of events (used by tests)
+        self.focus_check = None          # callable -> bool (is Roblox frontmost?)
+        self._focus_ok_until = 0.0
+
+    def _ensure_focus(self):
+        """Keys/clicks must only ever reach Roblox (never the Terminal etc.)."""
+        if self.focus_check is None or self.dry:
+            return
+        now = time.time()
+        if now < self._focus_ok_until:
+            return
+        if not self.focus_check():
+            self.release_all()
+            raise NotFocused("Roblox is not the frontmost app")
+        self._focus_ok_until = now + 0.5
+
+    # ------------------------------------------------------------ low level
+    def _post(self, ev, desc: tuple):
+        Quartz.CGEventSetIntegerValueField(ev, Quartz.kCGEventSourceUserData, MAGIC)
+        Quartz.CGEventSetFlags(ev, 0)    # no modifiers, ever
+        self.posted.append(desc)
+        if len(self.posted) > 500:
+            del self.posted[:250]
+        if not self.dry:
+            Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
+        self.last_post = time.time()
+
+    def _key(self, code: int, down: bool):
+        if code in FORBIDDEN_KEYCODES:
+            raise ValueError(f"refusing to send forbidden key code {code}")
+        ev = Quartz.CGEventCreateKeyboardEvent(self._src, code, down)
+        self._post(ev, ("key", code, down))
+        (self._held.add if down else self._held.discard)(code)
+
+    def release_all(self):
+        """Lift every key we may be holding (safe to call while paused)."""
+        for code in list(self._held):
+            try:
+                ev = Quartz.CGEventCreateKeyboardEvent(self._src, code, False)
+                self._post(ev, ("key", code, False))
+            except Exception:  # pragma: no cover
+                pass
+        self._held.clear()
+
+    # ----------------------------------------------------------- keyboard
+    def tap(self, key: str, hold_s: float = 0.06):
+        self.ctl.check()
+        self._ensure_focus()
+        code = KEY[key]
+        self._key(code, True)
+        try:
+            self._sleep(hold_s)
+        finally:
+            self._key(code, False)
+
+    def hold(self, keys: list[str], seconds: float):
+        """Hold several movement keys together (e.g. ['w','d']) for a while."""
+        self.ctl.check()
+        self._ensure_focus()
+        codes = [KEY[k] for k in keys]
+        try:
+            for c in codes:
+                self._key(c, True)
+            self._sleep(seconds)
+        finally:
+            for c in codes:
+                self._key(c, False)
+
+    def _sleep(self, s: float):
+        """Sleep in small slices so a pause/stop interrupts held keys quickly."""
+        end = time.time() + s
+        while True:
+            left = end - time.time()
+            if left <= 0:
+                return
+            if self.ctl.stopped.is_set() or self.ctl.paused.is_set():
+                self.release_all()
+                self.ctl.check()
+            time.sleep(min(0.02, left))
+
+    # -------------------------------------------------------------- mouse
+    def to_points(self, x_px: float, y_px: float, frame_w: int, frame_h: int) -> tuple[float, float]:
+        return x_px * self.Wp / frame_w, y_px * self.Hp / frame_h
+
+    def in_no_click(self, nx: float, ny: float) -> bool:
+        return any(r[0] <= nx <= r[2] and r[1] <= ny <= r[3] for r in self.no_click)
+
+    def move(self, xp: float, yp: float):
+        self.ctl.check()
+        self._ensure_focus()
+        ev = Quartz.CGEventCreateMouseEvent(self._src, Quartz.kCGEventMouseMoved, (xp, yp), Quartz.kCGMouseButtonLeft)
+        self._post(ev, ("move", round(xp), round(yp)))
+
+    def click(self, xp: float, yp: float, *, allow_masked: bool = False):
+        """Left click at a point (in *points*). Refuses the no-click areas."""
+        self.ctl.check()
+        nx, ny = xp / self.Wp, yp / self.Hp
+        if not allow_masked and self.in_no_click(nx, ny):
+            raise ValueError(f"refusing click inside a no-click area at ({nx:.3f},{ny:.3f})")
+        self.move(xp, yp)
+        self._sleep(0.05)
+        down = Quartz.CGEventCreateMouseEvent(self._src, Quartz.kCGEventLeftMouseDown, (xp, yp), Quartz.kCGMouseButtonLeft)
+        up = Quartz.CGEventCreateMouseEvent(self._src, Quartz.kCGEventLeftMouseUp, (xp, yp), Quartz.kCGMouseButtonLeft)
+        self._post(down, ("down", round(xp), round(yp)))
+        self._sleep(0.06)
+        self._post(up, ("up", round(xp), round(yp)))
+
+    def click_norm(self, nx: float, ny: float, **kw):
+        self.click(nx * self.Wp, ny * self.Hp, **kw)
+
+    def right_drag(self, dx_pts: float, dy_pts: float = 0.0, steps: int = 12):
+        """Rotate the Roblox camera: hold right button and move by (dx, dy)."""
+        self.ctl.check()
+        self._ensure_focus()
+        cx, cy = self.Wp * 0.5, self.Hp * 0.45
+        self.move(cx, cy)
+        down = Quartz.CGEventCreateMouseEvent(self._src, Quartz.kCGEventRightMouseDown, (cx, cy), Quartz.kCGMouseButtonRight)
+        self._post(down, ("rdown", round(cx), round(cy)))
+        try:
+            for i in range(steps):
+                ddx, ddy = dx_pts / steps, dy_pts / steps
+                ev = Quartz.CGEventCreateMouseEvent(self._src, Quartz.kCGEventRightMouseDragged, (cx, cy), Quartz.kCGMouseButtonRight)
+                Quartz.CGEventSetIntegerValueField(ev, Quartz.kCGMouseEventDeltaX, int(round(ddx)))
+                Quartz.CGEventSetIntegerValueField(ev, Quartz.kCGMouseEventDeltaY, int(round(ddy)))
+                self._post(ev, ("rdrag", round(ddx), round(ddy)))
+                self._sleep(0.015)
+        finally:
+            up = Quartz.CGEventCreateMouseEvent(self._src, Quartz.kCGEventRightMouseUp, (cx, cy), Quartz.kCGMouseButtonRight)
+            self._post(up, ("rup", round(cx), round(cy)))
+
+    def scroll(self, lines: int):
+        self.ctl.check()
+        self._ensure_focus()
+        ev = Quartz.CGEventCreateScrollWheelEvent(self._src, Quartz.kCGScrollEventUnitLine, 1, int(lines))
+        self._post(ev, ("scroll", int(lines)))
+
+
+class InputMonitor(threading.Thread):
+    """Listen-only event tap: user input pauses the bot, F8 toggles, F9 stops.
+
+    Requires Input Monitoring (or Accessibility) permission for the terminal.
+    """
+
+    MASK = (
+        Quartz.CGEventMaskBit(Quartz.kCGEventKeyDown)
+        | Quartz.CGEventMaskBit(Quartz.kCGEventMouseMoved)
+        | Quartz.CGEventMaskBit(Quartz.kCGEventLeftMouseDown)
+        | Quartz.CGEventMaskBit(Quartz.kCGEventRightMouseDown)
+        | Quartz.CGEventMaskBit(Quartz.kCGEventScrollWheel)
+        | Quartz.CGEventMaskBit(Quartz.kCGEventLeftMouseDragged)
+    )
+
+    def __init__(self, controller: Controller, inputs: Inputs, auto_pause: bool = True):
+        super().__init__(daemon=True, name="input-monitor")
+        self.ctl = controller
+        self.inputs = inputs
+        self.auto_pause = auto_pause
+        self.ok = threading.Event()
+        self.failed = threading.Event()
+        self.untagged_seen = 0
+        self._last_toggle = 0.0
+        self._tap = None
+
+    def _cb(self, proxy, etype, event, refcon):
+        try:
+            if etype in (Quartz.kCGEventTapDisabledByTimeout, Quartz.kCGEventTapDisabledByUserInput):
+                Quartz.CGEventTapEnable(self._tap, True)
+                return event
+            tag = Quartz.CGEventGetIntegerValueField(event, Quartz.kCGEventSourceUserData)
+            if tag == MAGIC:
+                return event
+            if etype == Quartz.kCGEventKeyDown:
+                code = Quartz.CGEventGetIntegerValueField(event, Quartz.kCGKeyboardEventKeycode)
+                now = time.time()
+                if code == F9:
+                    self.ctl.stop("F9 pressed")
+                    return event
+                if code == F8 and now - self._last_toggle > 0.4:
+                    self._last_toggle = now
+                    if self.ctl.paused.is_set():
+                        self.ctl.resume()
+                    else:
+                        self.ctl.pause("F8 pressed")
+                    return event
+            # any other real input => pause (user is back at the keyboard)
+            self.untagged_seen += 1
+            if self.auto_pause and not self.ctl.paused.is_set():
+                # ignore untagged events within 40 ms of our own posts (OS echoes)
+                if time.time() - self.inputs.last_post > 0.04:
+                    self.ctl.pause("you touched the keyboard/trackpad (press F8 to resume)")
+        except Exception:  # never let the callback throw into the OS
+            log.exception("input monitor callback error")
+        return event
+
+    def run(self):
+        self._tap = Quartz.CGEventTapCreate(
+            Quartz.kCGSessionEventTap, Quartz.kCGHeadInsertEventTap,
+            Quartz.kCGEventTapOptionListenOnly, self.MASK, self._cb, None)
+        if self._tap is None:
+            log.error("could not create event tap -- grant Input Monitoring to your terminal")
+            self.failed.set()
+            return
+        src = Quartz.CFMachPortCreateRunLoopSource(None, self._tap, 0)
+        Quartz.CFRunLoopAddSource(Quartz.CFRunLoopGetCurrent(), src, Quartz.kCFRunLoopCommonModes)
+        Quartz.CGEventTapEnable(self._tap, True)
+        self.ok.set()
+        Quartz.CFRunLoopRun()
