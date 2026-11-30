@@ -63,13 +63,23 @@ class Bot:
                          debug_dir=os.path.join(ROOT, "debug"))
         self.monitor = InputMonitor(self.ctl, self.inp, auto_pause=not args.no_auto_pause)
         self.failures = 0
-        self.holding: str | None = None
         self.started_up = False
         self.last_safety = 0.0
         self.last_summary = 0.0
         self.once_done: set[str] = set()
 
     # ------------------------------------------------------------- helpers
+    @property
+    def holding(self) -> str | None:
+        """Which food we carry; saved in state.json so a restart remembers it."""
+        return self.sched.learned.get("holding")
+
+    @holding.setter
+    def holding(self, key: str | None):
+        if self.sched.learned.get("holding") != key:
+            self.sched.learned["holding"] = key
+            self.sched.save()
+
     def _on_state(self, msg: str):
         notify(f"Bot {msg}")
 
@@ -115,13 +125,24 @@ class Bot:
         g = self.game
         fr = g.home()
         if V.holding_food(fr):
-            food = FOODS[self.holding] if self.holding else g.identify_held()
-            self.holding = food.key
-            log.info("already holding %s; delivering it", food.name)
-            g.deliver(food)
-            self.holding = None
-            self.once_done.add(food.key)
-            return
+            if self.holding:
+                candidates = [FOODS[self.holding]]
+            else:   # unknown (e.g. first run after a crash): try each machine type
+                guess = g.identify_held()
+                candidates = ([guess] if guess else []) + [f for f in FOODS.values() if f is not guess]
+            for food in candidates:
+                log.info("holding food (%s?); trying to deliver it", food.name)
+                try:
+                    g.deliver(food)
+                except NoFreeMachine:
+                    if len(candidates) > 1:
+                        g.home()
+                        continue
+                    raise
+                self.holding = None
+                self.once_done.add(food.key)
+                return
+            raise NoFreeMachine("unknown held food")
         self.holding = None
         try:
             if g.finish_pending(fr, floor="ground"):
@@ -262,7 +283,10 @@ class Bot:
                 except NoFreeMachine as e:
                     machine = str(e)
                     log.warning("no empty %s visible; rechecking in %ds", machine, self.T["unknown_recheck_s"])
-                    self.sched.presume_busy(machine, self.T["unknown_recheck_s"])
+                    if machine in self.sched.slots:
+                        self.sched.presume_busy(machine, self.T["unknown_recheck_s"])
+                    else:
+                        time.sleep(60)
                 except NeedRecovery as e:
                     self._safe_recover(str(e))
                 except Exception as e:  # never crash overnight; log, recover, continue

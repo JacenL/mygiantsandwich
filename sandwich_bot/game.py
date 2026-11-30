@@ -688,13 +688,17 @@ class Game:
         raise NeedRecovery("rejoin timed out")
 
     def identify_held(self) -> Food | None:
-        """After a restart we may be holding something: the green highlight
-        type tells which food it is (only matching machines light up)."""
+        """Best guess of the carried food after a restart: the matching machines
+        glow green. Returns None when it cannot tell (caller then tries each)."""
         fr = self.home()
+        best, best_n = None, 0
         for f in FOODS.values():
-            if f.floor == "ground" and V.machine_targets(fr, f.machine, self.cfg):
-                return f
-        return FOODS["kiwi"]  # only boards are upstairs; deliver() will verify
+            if f.floor != "ground":
+                continue
+            n = sum(b.area for b in V.green_blobs(fr, f.machine, self.cfg))
+            if n > best_n:
+                best, best_n = f, n
+        return best if best_n > 0 else None
 
     def dry_roll(self, pulls: int) -> dict[str, int]:
         """Pull the lever N times WITHOUT buying; log every label read."""
