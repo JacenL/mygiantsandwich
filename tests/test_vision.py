@@ -124,3 +124,19 @@ def test_started_timers(frame):
     assert 5400 in s
     s = [x.seconds for x in V.read_signs(frame("rasp_started_finish_food"), (0, 0.12, 0.885, 0.85))]
     assert 7200 in s
+
+
+@pytest.mark.parametrize("name,food", [("strudel_click_lever", "strudel"), ("rasp_click_knob", "raspberry"),
+                                       ("kiwi_click_knife", "kiwi")])
+def test_click_signs(frame, name, food):
+    assert food in [k for k, _ in V.click_signs(frame(name))]
+
+
+@pytest.mark.parametrize("name", ["after_home_1", "strudel_started", "rasp_insert_prompt"])
+def test_no_click_signs(frame, name):
+    assert V.click_signs(frame(name)) == []
+
+
+def test_balance(frame):
+    assert abs(V.read_balance(frame("collect_before")) - 27.99e15) < 1e13
+    assert abs(V.read_balance(frame("collect_on_pad")) - 29.08e15) < 1e13

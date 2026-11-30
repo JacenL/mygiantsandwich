@@ -215,8 +215,11 @@ def machine_targets(frame: Frame, machine: str, cfg: dict) -> list[Target]:
         w, h = bl.x1 - bl.x0, bl.y1 - bl.y0
         has = any(bl.x0 - 0.5 * w <= s.cx <= bl.x1 + 0.5 * w and bl.y0 - 2.2 * h <= s.cy <= bl.y1 + 0.3 * h
                   for s in signs)
-        if has or bl.area >= 4 * min_area:
+        if has or bl.area >= 8 * min_area:
             out.append(Target(bl, has))
+    # unsigned blobs are only a last resort (could be a timer screen or the lever)
+    if any(t.has_sign for t in out):
+        out = [t for t in out if t.has_sign]
     out.sort(key=lambda t: (not t.has_sign, -t.blob.area))
     return out
 
@@ -254,6 +257,28 @@ def find_collect(frame: Frame) -> Collect | None:
         raw = vb.text
         val = tm.parse_money(vb.text)
     return Collect(c.cx, c.cy, val, raw)
+
+
+def read_balance(frame: Frame) -> float | None:
+    """The player's money (bottom-left, e.g. '$32.58Qa')."""
+    vals = [tm.parse_money(b.text) for b in frame.ocr((0.0, 0.90, 0.25, 0.995)) if "$" in b.text]
+    vals = [v for v in vals if v]
+    return max(vals) if vals else None
+
+
+CLICK_FOOD = {"lever": "strudel", "knob": "raspberry", "knife": "kiwi"}
+
+
+def click_signs(frame: Frame) -> list[tuple[str, TextBox]]:
+    """Machines that were loaded but never started: their sign says 'CLICK LEVER/KNOB/KNIFE'."""
+    out = []
+    for b in frame.text:
+        low = b.text.lower().replace(" ", "")
+        if "click" in low or "cl1ck" in low:
+            for word, food in CLICK_FOOD.items():
+                if word in low:
+                    out.append((food, b))
+    return out
 
 
 # ------------------------------------------------------------------ timers

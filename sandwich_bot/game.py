@@ -213,6 +213,7 @@ class Game:
                 continue
             dx = x - 0.5
             if abs(dx) <= 0.04:
+                log.info("camera aligned (plate x=%.3f, %d steps)", x, step)
                 return fr
             # cam_dir=+1: pressing Right moves targets left -> press Right when the target is right of centre
             k = "right" if (dx > 0) == (cam_dir > 0) else "left"
@@ -331,30 +332,37 @@ class Game:
             pulls += 1
             self.sched.stats["pulls"] = self.sched.stats.get("pulls", 0) + 1
             t0 = time.time()
+            deadline = t0 + self.T["label_wait_s"]
             confirm = None
-            while time.time() - t0 < self.T["label_wait_s"]:
+            seen = None
+            while time.time() < deadline:
                 time.sleep(self.T["label_poll_s"])
                 lab = V.read_label(self.snap())
                 if lab is None:
                     continue
                 age = time.time() - t0
                 # a label identical to the previous one this early is stale
-                if lab.name == prev_name and age < 0.9:
+                if (lab.name == prev_name and age < 0.9) or age < 0.3:
                     continue
-                if age < 0.3:
-                    continue
-                if lab.food in wanted and lab.confident:
+                seen = lab
+                if lab.food in wanted:
+                    # never pull over a possible target: keep reading until it is confirmed
+                    deadline = max(deadline, time.time() + 1.5)
+                    if not lab.confident:
+                        continue
                     if confirm == lab.food:
                         log.info("rolled %s after %d pulls", lab.food, pulls)
                         self.sched.save()
                         return lab.food
                     confirm = lab.food
                     continue
-                if lab.food is None and lab.rarity:
+                if lab.food is None and lab.rarity and confirm is None:
                     prev_name = lab.name
                     break
             else:
-                prev_name = None
+                prev_name = seen.name if seen else None
+            if pulls % 10 == 0:
+                log.info("roll: %d pulls so far (last label %s)", pulls, seen)
         self.sched.save()
         log.warning("no wanted food after %d pulls", pulls)
         return None
@@ -385,27 +393,24 @@ class Game:
     def collect(self) -> bool:
         """Walk onto the green Collect pad behind the pedestal."""
         fr = self.snap()
-        c = V.find_collect(fr)
-        before = c.value if c else None
+        bal0 = V.read_balance(fr)
 
         def locate(f: Frame):
             cc = V.find_collect(f)
             if cc is None:
-                return None
+                return 0.5, 0.35          # straight ahead (the pad is just past the pedestal)
             return cc.x / f.W, cc.y / f.H + 0.12
 
         def arrived(f: Frame):
-            cc = V.find_collect(f)
-            if cc is None or cc.value is None:
-                return False
-            return cc.value == 0 or (before is not None and before > 0 and cc.value < before * 0.05)
+            bal = V.read_balance(f)
+            return bal is not None and bal0 is not None and bal > bal0 * 1.0000001
 
-        got = self.servo(locate, arrived, max_steps=14, search_rotations=0)
+        got = self.servo(locate, arrived, max_steps=12, search_rotations=0)
         if got is not None:
             self.sched.count("collects")
-            log.info("collected (was %s)", f"{before:.3g}" if before else "?")
+            log.info("collected (balance %.4g -> %.4g)", bal0 or 0, V.read_balance(got) or 0)
             return True
-        log.info("collect: pad not confirmed (value before %s)", before)
+        log.info("collect: balance did not go up (pad empty or not reached)")
         return False
 
     # ------------------------------------------------------------ delivering
@@ -413,6 +418,7 @@ class Game:
         """Carry the held food into an empty machine and start it. Returns ready_at."""
         if food.floor == "top":
             self.go_up()
+            self.finish_pending(self.snap(), floor="top")
         ax, ay = self.anchor
 
         def locate(f: Frame):
@@ -464,32 +470,45 @@ class Game:
 
     def activate(self, food: Food) -> float:
         """Click the machine's start part (lever/knob/knife) and confirm the timer."""
+        sign = None
         fr = self.snap()
-        sign = self._find_sign(fr, food.start_sign)
-        if sign is None:
-            # maybe it already started (e.g. second click attempt)
+        for _ in range(5):                       # the sign can take a moment to change
+            sign = self._find_sign(fr, food.start_sign)
+            if sign is not None:
+                break
             s = self._read_started_timer(fr, None, food)
-            if s is not None:
+            if s is not None:                    # already running (e.g. second attempt)
                 return time.time() + s
-            raise NeedRecovery(f"no '{food.start_sign}' sign after Insert")
-        h = max(sign.h, 30.0)
-        # prior offsets (in sign heights) measured from the recordings, then learned ones
-        prior = {"toaster": (0.2, -3.5), "pan": (-2.9, 5.6), "board": (0.3, 5.9)}[food.machine]
-        learned = self.sched.learned.get(f"hover_{food.machine}")
-        seeds = ([tuple(learned)] if learned else []) + [prior]
-        cands: list[tuple[float, float]] = []
-        for (ox, oy) in seeds:
-            for r in range(0, 6):
-                for dxu in range(-r, r + 1):
-                    for dyu in range(-r, r + 1):
-                        if max(abs(dxu), abs(dyu)) != r:
-                            continue
-                        cands.append((ox + dxu * 0.8, oy + dyu * 0.8))
-        seen = set()
-        cands = [c for c in cands if not (c in seen or seen.add(c))]
+            self.sleep(0.4)
+            fr = self.snap()
+        pts: list[tuple[float, float, float, float]] = []   # (x px, y px, ux, uy)
+        if sign is not None:
+            h = max(sign.h, 30.0)
+            # prior offsets (in sign heights) measured from the recordings, then learned ones
+            prior = {"toaster": (0.2, -3.5), "pan": (-2.9, 5.6), "board": (0.3, 5.9)}[food.machine]
+            learned = self.sched.learned.get(f"hover_{food.machine}")
+            seeds = ([tuple(learned)] if learned else []) + [prior]
+            seen = set()
+            for (ox, oy) in seeds:
+                for r in range(0, 6):
+                    for dxu in range(-r, r + 1):
+                        for dyu in range(-r, r + 1):
+                            if max(abs(dxu), abs(dyu)) != r:
+                                continue
+                            u = (round(ox + dxu * 0.8, 2), round(oy + dyu * 0.8, 2))
+                            if u not in seen:
+                                seen.add(u)
+                                pts.append((sign.cx + u[0] * h, sign.cy + u[1] * h, u[0], u[1]))
+        else:
+            # no readable sign: sweep a grid around the character, nearest first
+            log.info("no '%s' sign read; searching around the character", food.start_sign)
+            h = 0.03 * fr.H
+            ax, ay = self.anchor
+            grid = [(ax + i * 0.035, ay + j * 0.045) for i in range(-6, 7) for j in range(-8, 4)]
+            grid.sort(key=lambda p: math.hypot(p[0] - ax, (p[1] - ay) * 0.7))
+            pts = [(gx * fr.W, gy * fr.H, 0.0, 0.0) for gx, gy in grid]
         win = int(2.5 * h)
-        for (ux, uy) in cands[:140]:
-            x, y = sign.cx + ux * h, sign.cy + uy * h
+        for (x, y, ux, uy) in pts[:160]:
             nx, ny = x / fr.W, y / fr.H
             if not (0.02 < nx < 0.88 and 0.12 < ny < 0.9) or self.inp.in_no_click(nx, ny):
                 continue
@@ -513,16 +532,48 @@ class Game:
                     fr2 = self.snap()
                     s = self._read_started_timer(fr2, sign, food)
                 if s is not None:
-                    self.sched.learned[f"hover_{food.machine}"] = [round(ux, 2), round(uy, 2)]
-                    self.sched.save()
+                    if sign is not None:
+                        self.sched.learned[f"hover_{food.machine}"] = [round(ux, 2), round(uy, 2)]
+                        self.sched.save()
                     return time.time() + s
-                if self._find_sign(fr2, food.start_sign) is None:
+                if sign is not None and self._find_sign(fr2, food.start_sign) is None:
                     # sign gone, timer unreadable: assume it started now
                     self.sched.learned[f"hover_{food.machine}"] = [round(ux, 2), round(uy, 2)]
                     return time.time() + food.cook_s
                 fr = fr2
         self.inp.move(self.inp.Wp * 0.5, self.inp.Hp * 0.85)
         raise NeedRecovery(f"could not find the {food.start_sign.split()[-1].lower()} to click")
+
+    def finish_pending(self, fr: Frame, floor: str) -> bool:
+        """A machine on this floor shows 'CLICK LEVER/KNOB/KNIFE' (loaded but never
+        started, e.g. after an interrupted trip): walk to it and start it."""
+        want = {"ground": ("strudel", "raspberry"), "top": ("kiwi",)}[floor]
+        pend = [(k, b) for k, b in V.click_signs(fr) if k in want]
+        if not pend:
+            return False
+        key, _ = max(pend, key=lambda kb: kb[1].h)
+        food = FOODS[key]
+        log.warning("found a loaded but unstarted %s; starting it", food.machine)
+
+        def locate(f: Frame):
+            ps = [b for k, b in V.click_signs(f) if k == key]
+            if not ps:
+                return None
+            b = max(ps, key=lambda b: b.h)
+            return b.cx / f.W, min(0.9, b.cy / f.H + 0.18)
+
+        def arrived(f: Frame):
+            ps = [b for k, b in V.click_signs(f) if k == key]
+            return bool(ps) and max(b.h for b in ps) >= 0.035 * f.H
+
+        got = self.servo(locate, arrived, max_steps=25, search_rotations=0)
+        if got is None:
+            log.warning("could not reach the unstarted %s", food.machine)
+            return False
+        ready_at = self.activate(food)
+        self.sched.started(food.machine, ready_at)
+        log.info("started pending %s -> ready in %d min", food.name, int((ready_at - time.time()) / 60))
+        return True
 
     # ----------------------------------------------------------- scanning
     def scan_ground(self) -> None:

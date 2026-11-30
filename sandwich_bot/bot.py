@@ -123,6 +123,12 @@ class Bot:
             self.once_done.add(food.key)
             return
         self.holding = None
+        try:
+            if g.finish_pending(fr, floor="ground"):
+                g.home()
+        except NeedRecovery as e:
+            log.warning("pending machine: %s", e)
+            g.home()
         wanted_keys = self._verify_unknowns(wanted_keys)
         if not wanted_keys:
             return
@@ -244,12 +250,8 @@ class Bot:
                     self.step()
                     self.failures = 0
                 except Paused:
-                    self.inp.release_all()
-                    while self.ctl.paused.is_set() and not self.ctl.stopped.is_set():
-                        time.sleep(0.3)
-                    if self.ctl.stopped.is_set():
+                    if not self._wait_while_paused():
                         break
-                    self.game.last_input_time = time.time()
                 except Stopped as e:
                     log.warning("stopping: %s", e)
                     break
@@ -262,10 +264,12 @@ class Bot:
                     log.warning("no empty %s visible; rechecking in %ds", machine, self.T["unknown_recheck_s"])
                     self.sched.presume_busy(machine, self.T["unknown_recheck_s"])
                 except NeedRecovery as e:
-                    self._recover(str(e))
+                    self._safe_recover(str(e))
                 except Exception as e:  # never crash overnight; log, recover, continue
                     log.error("unexpected error: %s\n%s", e, traceback.format_exc())
-                    self._recover(f"error: {e}")
+                    self._safe_recover(f"error: {e}")
+                if self.ctl.stopped.is_set():
+                    break
         finally:
             self.inp.release_all()
             caf.terminate()
@@ -273,6 +277,26 @@ class Bot:
             log.info("final stats: %s", self.sched.stats)
             notify(f"Sandwich bot stopped: {self.ctl.reason or 'exit'}")
         return 0
+
+    def _wait_while_paused(self) -> bool:
+        """Block while paused. Returns False if the bot was stopped meanwhile."""
+        self.inp.release_all()
+        while self.ctl.paused.is_set() and not self.ctl.stopped.is_set():
+            time.sleep(0.3)
+        if self.ctl.stopped.is_set():
+            return False
+        roblox.focus()                      # back to Roblox's fullscreen space
+        self.game.last_input_time = time.time()
+        return True
+
+    def _safe_recover(self, why: str):
+        """Recovery that tolerates being paused/stopped half-way."""
+        try:
+            self._recover(why)
+        except Paused:
+            self._wait_while_paused()
+        except Stopped:
+            pass
 
     def _recover(self, why: str):
         self.failures += 1

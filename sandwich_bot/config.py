@@ -63,7 +63,7 @@ DEFAULTS: dict = {
     # ---------------------------------------------------------- colours (HSV, OpenCV 0..180)
     "highlight_hsv": {
         "toaster": [[64, 45, 70], [80, 140, 165]],
-        "pan": [[72, 100, 35], [90, 200, 110]],
+        "pan": [[62, 95, 35], [90, 210, 130]],
         "board": [[25, 120, 160], [38, 200, 235]],
     },
     "highlight_min_area_frac": 0.0006,   # of screen area (≈3.5k px at 3024x1964)
@@ -73,7 +73,7 @@ DEFAULTS: dict = {
     "timing": {
         "lever_hold_s": 0.35,
         "label_poll_s": 0.08,
-        "label_wait_s": 1.2,
+        "label_wait_s": 1.5,
         "max_pulls": 300,
         "after_home_s": 1.0,
         "after_floor_s": 1.2,
