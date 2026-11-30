@@ -403,7 +403,7 @@ class Game:
 
         def arrived(f: Frame):
             bal = V.read_balance(f)
-            return bal is not None and bal0 is not None and bal > bal0 * 1.0000001
+            return bal is not None and bal0 is not None and bal0 * 1.0000001 < bal < bal0 * 1.5
 
         got = self.servo(locate, arrived, max_steps=12, search_rotations=0)
         if got is not None:
@@ -458,14 +458,16 @@ class Game:
             hits = [b for b in fr.ocr((0, 0.11, 0.885, 0.9)) if tm.ratio(b.text, text) >= 0.7]
         return max(hits, key=lambda b: b.h) if hits else None
 
-    def _read_started_timer(self, fr: Frame, near, food: Food) -> int | None:
+    def _read_started_timer(self, fr: Frame, near, food: Food, fresh_s: int = 20) -> int | None:
+        """A timer of this food that started within the last ``fresh_s`` seconds
+        (so a machine started earlier in view is never mistaken for this one)."""
         if near is not None:
             h = max(near.h, 20)
             roi = ((near.cx - 6 * h) / fr.W, (near.cy - 3 * h) / fr.H, (near.cx + 6 * h) / fr.W, (near.cy + 3 * h) / fr.H)
             signs = V.read_signs(fr, tuple(max(0.0, min(1.0, v)) for v in roi))
         else:
             signs = V.read_signs(fr, (0, 0.11, 0.885, 0.9))
-        good = [s.seconds for s in signs if s.seconds is not None and food.cook_s - 120 <= s.seconds <= food.cook_s]
+        good = [s.seconds for s in signs if s.seconds is not None and food.cook_s - fresh_s <= s.seconds <= food.cook_s]
         return max(good) if good else None
 
     def activate(self, food: Food) -> float:
@@ -481,34 +483,41 @@ class Game:
                 return time.time() + s
             self.sleep(0.4)
             fr = self.snap()
-        pts: list[tuple[float, float, float, float]] = []   # (x px, y px, ux, uy)
+        ax, ay = self.anchor
+        pts: list[tuple[float, float, str]] = []   # (x px, y px, how)
+        seen: set[tuple[int, int]] = set()
+
+        def add(x: float, y: float, how: str):
+            k = (int(x // 25), int(y // 25))
+            if k not in seen and 0.02 * fr.W < x < 0.88 * fr.W and 0.12 * fr.H < y < 0.9 * fr.H:
+                seen.add(k)
+                pts.append((x, y, how))
+
+        # 1) where the part was last time, relative to the character
+        la = self.sched.learned.get(f"part_{food.machine}")
+        if la:
+            for r in range(0, 4):
+                for i in range(-r, r + 1):
+                    for j in range(-r, r + 1):
+                        if max(abs(i), abs(j)) == r:
+                            add((ax + la[0] + i * 0.025) * fr.W, (ay + la[1] + j * 0.03) * fr.H, "learned")
+        # 2) relative to the CLICK sign (offsets measured from the recordings)
+        h = max(sign.h, 30.0) if sign is not None else 0.03 * fr.H
         if sign is not None:
-            h = max(sign.h, 30.0)
-            # prior offsets (in sign heights) measured from the recordings, then learned ones
             prior = {"toaster": (0.2, -3.5), "pan": (-2.9, 5.6), "board": (0.3, 5.9)}[food.machine]
-            learned = self.sched.learned.get(f"hover_{food.machine}")
-            seeds = ([tuple(learned)] if learned else []) + [prior]
-            seen = set()
-            for (ox, oy) in seeds:
-                for r in range(0, 6):
-                    for dxu in range(-r, r + 1):
-                        for dyu in range(-r, r + 1):
-                            if max(abs(dxu), abs(dyu)) != r:
-                                continue
-                            u = (round(ox + dxu * 0.8, 2), round(oy + dyu * 0.8, 2))
-                            if u not in seen:
-                                seen.add(u)
-                                pts.append((sign.cx + u[0] * h, sign.cy + u[1] * h, u[0], u[1]))
-        else:
-            # no readable sign: sweep a grid around the character, nearest first
-            log.info("no '%s' sign read; searching around the character", food.start_sign)
-            h = 0.03 * fr.H
-            ax, ay = self.anchor
-            grid = [(ax + i * 0.035, ay + j * 0.045) for i in range(-6, 7) for j in range(-8, 4)]
-            grid.sort(key=lambda p: math.hypot(p[0] - ax, (p[1] - ay) * 0.7))
-            pts = [(gx * fr.W, gy * fr.H, 0.0, 0.0) for gx, gy in grid]
-        win = int(2.5 * h)
-        for (x, y, ux, uy) in pts[:160]:
+            for r in range(0, 4):
+                for i in range(-r, r + 1):
+                    for j in range(-r, r + 1):
+                        if max(abs(i), abs(j)) == r:
+                            add(sign.cx + (prior[0] + i * 0.8) * h, sign.cy + (prior[1] + j * 0.8) * h, "sign")
+        # 3) a grid around the character, nearest first (the part of the machine
+        #    we are standing at is the closest clickable one)
+        grid = [(ax + i * 0.03, ay + j * 0.04) for i in range(-9, 10) for j in range(-9, 5)]
+        grid.sort(key=lambda p: math.hypot(p[0] - ax, (p[1] - ay) * 0.8))
+        for gx, gy in grid:
+            add(gx * fr.W, gy * fr.H, "grid")
+        win = int(max(2.5 * h, 0.04 * fr.H))
+        for (x, y, how) in pts[:260]:
             nx, ny = x / fr.W, y / fr.H
             if not (0.02 < nx < 0.88 and 0.12 < ny < 0.9) or self.inp.in_no_click(nx, ny):
                 continue
@@ -519,26 +528,22 @@ class Game:
             time.sleep(0.09)
             after = V.hover_green(self.snap().img[y0:y1, x0:x1], self.cfg)
             if after - base >= max(400, self.cfg["hover_min_delta_frac"] * fr.W * fr.H):
-                log.info("hover hit for %s at offset (%.1f, %.1f) [+%d green px]", food.machine, ux, uy, after - base)
+                log.info("hover hit for %s (%s) at (%.3f, %.3f) [+%d green px]", food.machine, how, nx, ny, after - base)
                 # final safety: no purchase window, then click
                 self.guard()
                 self.inp.click(xp, yp)
                 self.inp.move(self.inp.Wp * 0.5, self.inp.Hp * 0.85)
-                self.sleep(0.9)
-                fr2 = self.snap()
-                s = self._read_started_timer(fr2, sign, food)
-                if s is None:
-                    self.sleep(0.8)
+                for wait in (0.9, 0.8, 0.8):
+                    self.sleep(wait)
                     fr2 = self.snap()
-                    s = self._read_started_timer(fr2, sign, food)
-                if s is not None:
-                    if sign is not None:
-                        self.sched.learned[f"hover_{food.machine}"] = [round(ux, 2), round(uy, 2)]
+                    s = self._read_started_timer(fr2, None, food)   # a fresh timer anywhere in view
+                    if s is not None:
+                        self.sched.learned[f"part_{food.machine}"] = [round(nx - ax, 3), round(ny - ay, 3)]
                         self.sched.save()
-                    return time.time() + s
+                        return time.time() + s
                 if sign is not None and self._find_sign(fr2, food.start_sign) is None:
                     # sign gone, timer unreadable: assume it started now
-                    self.sched.learned[f"hover_{food.machine}"] = [round(ux, 2), round(uy, 2)]
+                    self.sched.learned[f"part_{food.machine}"] = [round(nx - ax, 3), round(ny - ay, 3)]
                     return time.time() + food.cook_s
                 fr = fr2
         self.inp.move(self.inp.Wp * 0.5, self.inp.Hp * 0.85)
