@@ -12,6 +12,8 @@ import os
 import sys
 import time
 
+import subprocess
+
 import cv2
 import numpy as np
 
@@ -34,12 +36,24 @@ def _setup():
     return cfg, ctl, inp, game
 
 
+def back_to_terminal():
+    """Switch back from fullscreen Roblox so the results can be read."""
+    subprocess.run(["open", "-a", "Terminal"], capture_output=True)
+
+
+def beep():
+    subprocess.Popen(["afplay", "/System/Library/Sounds/Glass.aiff"])
+
+
 def cmd_test():
     cfg, ctl, inp, game = _setup()
+    print("switching to Roblox for a screenshot (nothing is pressed)...")
     roblox.focus()
-    time.sleep(0.8)
+    time.sleep(1.5)
+    roblox_front = roblox.frontmost_is_roblox()
     fr = snap()
-    print(f"frame {fr.W}x{fr.H}  screen points {screen_points()}  roblox front={roblox.frontmost_is_roblox()}")
+    back_to_terminal()
+    print(f"frame {fr.W}x{fr.H}  screen points {screen_points()}  roblox was in front={roblox_front}")
     print("in_game:", V.in_game(fr), " floor:", V.floor(fr), " holding:", V.holding_food(fr))
     print("prompt:", V.find_prompt(fr))
     print("label:", V.read_label(fr))
@@ -67,35 +81,45 @@ def cmd_test():
 
 
 def cmd_input():
+    """Runs entirely in Terminal (Roblox not needed)."""
     cfg, ctl, inp, game = _setup()
+    inp.focus_check = None          # this check does not need Roblox in front
     mon = InputMonitor(ctl, inp)
     mon.start()
     mon.ok.wait(3)
-    print("event tap running:", mon.ok.is_set())
+    print("1) event tap running:", mon.ok.is_set(), "(should be True)")
     if not mon.ok.is_set():
         print("-> grant Input Monitoring to Terminal (System Settings > Privacy & Security)")
         return
-    roblox.focus()
+    print("   hands off the keyboard and trackpad for 3 seconds...")
+    time.sleep(3)
+    ctl.resume()
+    x0, y0 = inp.Wp * 0.5, inp.Hp * 0.5
+    for i in range(10):             # a few synthetic mouse moves
+        inp.move(x0 + i * 4, y0)
+        time.sleep(0.03)
     time.sleep(0.5)
-    inp.move(inp.Wp * 0.5, inp.Hp * 0.85)
-    time.sleep(0.5)
-    print("after a synthetic mouse move, paused =", ctl.paused.is_set(), "(should be False)")
-    print("now touch the trackpad within 8 seconds ...")
+    print("2) after the bot's own mouse moves, paused =", ctl.paused.is_set(), "(should be False)")
+    ctl.resume()
+    beep()
+    print("3) NOW touch/move the trackpad (within 10 s)...")
     t = time.time()
-    while time.time() - t < 8 and not ctl.paused.is_set():
-        time.sleep(0.1)
-    print("detected your input -> paused =", ctl.paused.is_set(), "(should be True)")
-    print("press F8 to resume (8 s) ...")
+    while time.time() - t < 10 and not ctl.paused.is_set():
+        time.sleep(0.05)
+    print("   your input was detected -> paused =", ctl.paused.is_set(), "(should be True)")
+    beep()
+    print("4) NOW press fn + F8 to resume (within 10 s)...")
     t = time.time()
-    while time.time() - t < 8 and ctl.paused.is_set():
-        time.sleep(0.1)
-    print("resumed =", not ctl.paused.is_set())
+    while time.time() - t < 10 and ctl.paused.is_set():
+        time.sleep(0.05)
+    print("   resumed =", not ctl.paused.is_set(), "(should be True)")
 
 
 def cmd_home():
     cfg, ctl, inp, game = _setup()
     roblox.focus()
     fr = game.home()
+    back_to_terminal()
     print("home OK; prompt:", V.find_prompt(fr), "label:", V.read_label(fr))
 
 
@@ -120,6 +144,7 @@ def cmd_camera():
     c = snap().img
     print(f"right-drag 120 pt -> image shift {_shift(b, c):+.1f} px")
     game.home()
+    back_to_terminal()
 
 
 def cmd_lever():
@@ -128,9 +153,13 @@ def cmd_lever():
     game.home()
     ok = game.press_e("Pull Lever")
     print("pressed:", ok)
+    reads = []
     for i in range(10):
         time.sleep(0.15)
-        print(f"t+{(i + 1) * 0.15:.2f}s label:", V.read_label(snap()))
+        reads.append(V.read_label(snap()))
+    back_to_terminal()
+    for i, lab in enumerate(reads):
+        print(f"t+{(i + 1) * 0.15:.2f}s label:", lab)
 
 
 def main():
