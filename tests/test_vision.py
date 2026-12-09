@@ -140,3 +140,58 @@ def test_no_click_signs(frame, name):
 def test_balance(frame):
     assert abs(V.read_balance(frame("collect_before")) - 27.99e15) < 1e13
     assert abs(V.read_balance(frame("collect_on_pad")) - 29.08e15) < 1e13
+
+
+def _synthetic(vs_pulse: int, digit_on: bool):
+    """Orange floor with: a pulsing green square, a static green square, and a
+    'timer digit' square that is green or black depending on ``digit_on``."""
+    import cv2
+    import numpy as np
+    from sandwich_bot.capture import Frame
+    hsv = np.zeros((982, 1512, 3), np.uint8)
+    hsv[...] = (11, 200, 220)
+    hsv[500:600, 300:420] = (62, 130, vs_pulse)       # the knob (pulses)
+    hsv[500:600, 700:820] = (60, 140, 110)            # static green thing
+    hsv[500:600, 1000:1060] = (58, 200, 230) if digit_on else (0, 0, 20)
+    return Frame(cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR))
+
+
+def test_pulsing_parts_only_the_pulsing_one():
+    vs = [70, 85, 100, 115, 100, 85, 70]
+    frames = [_synthetic(v, digit_on=i < 4) for i, v in enumerate(vs)]
+    parts = V.pulsing_parts(frames, CFG)
+    assert len(parts) == 1
+    p = parts[0]
+    assert abs(p.cx / frames[0].W - 360 / 1512) < 0.01 and abs(p.cy / frames[0].H - 550 / 982) < 0.01
+
+
+def test_pulsing_parts_nothing_when_static():
+    frames = [_synthetic(90, digit_on=True) for _ in range(5)]
+    assert V.pulsing_parts(frames, CFG) == []
+
+
+def test_green_parts_finds_the_pan_knob(frame):
+    f = frame("rasp_click_knob")
+    knobs = [p for p in V.green_parts(f, CFG) if p.cy / f.H > 0.5]
+    assert knobs and abs(knobs[0].cx / f.W - 0.676) < 0.03 and abs(knobs[0].cy / f.H - 0.67) < 0.03
+
+
+def test_green_parts_none_at_home(frame):
+    assert V.green_parts(frame("after_home_1"), CFG) == []
+
+
+def test_pulsing_part_click_point_stays_clickable():
+    """A long part reaching under the bottom limit is clicked on its visible upper end."""
+    import cv2
+    import numpy as np
+    from sandwich_bot.capture import Frame
+    frames = []
+    for v in (70, 95, 120, 95, 70):
+        hsv = np.zeros((982, 1512, 3), np.uint8)
+        hsv[...] = (11, 200, 220)
+        hsv[820:982, 1000:1060] = (70, 60, v)          # 'knife blade', mostly below y=0.9
+        frames.append(Frame(cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)))
+    parts = V.pulsing_parts(frames, CFG)
+    assert len(parts) == 1
+    p = parts[0]
+    assert p.cy / frames[0].H < 0.9 and 1000 <= p.cx <= 1060

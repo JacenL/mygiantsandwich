@@ -44,6 +44,8 @@ class Game:
         self.S = cfg["screen"]
         self.anchor = tuple(self.S["char_anchor"])
         self.private_failures = 0
+        for k in [k for k in sched.learned if k.startswith("part_")]:
+            sched.learned.pop(k)
         self.last_input_time = time.time()
 
     # ---------------------------------------------------------------- basics
@@ -60,14 +62,18 @@ class Game:
     def px_to_pts(self, fr: Frame, x: float, y: float) -> tuple[float, float]:
         return self.inp.to_points(x, y, fr.W, fr.H)
 
-    def save_debug(self, fr: Frame, tag: str):
+    def save_debug(self, fr: Frame, tag: str, boxes=()):
+        """Save a half-size copy of a Roblox frame, optionally with (x0, y0, x1, y1, bgr) boxes."""
         if not self.debug_dir:
             return
         import os
         import cv2
         os.makedirs(self.debug_dir, exist_ok=True)
         p = os.path.join(self.debug_dir, f"{time.strftime('%Y%m%d-%H%M%S')}_{tag}.jpg")
-        cv2.imwrite(p, cv2.resize(fr.img, (fr.W // 2, fr.H // 2)), [cv2.IMWRITE_JPEG_QUALITY, 70])
+        img = fr.img.copy() if boxes else fr.img
+        for x0, y0, x1, y1, col in boxes:
+            cv2.rectangle(img, (int(x0), int(y0)), (int(x1), int(y1)), col, 6)
+        cv2.imwrite(p, cv2.resize(img, (fr.W // 2, fr.H // 2)), [cv2.IMWRITE_JPEG_QUALITY, 70])
         log.info("saved debug frame %s", p)
 
     # ---------------------------------------------------------------- safety
@@ -197,39 +203,72 @@ class Game:
     def align_camera(self, max_steps: int = 24) -> Frame:
         """Turn the camera (arrow keys) until the 'Collect' label over the
         sandwich plate is centred, i.e. the standard view from the lever."""
+        fr, ok = self.center_on(self._plate_x, what="plate", max_steps=max_steps, sweep=True)
+        if not ok:
+            log.warning("camera alignment did not converge")
+        return fr
+
+    def center_on(self, locate_x, *, what: str, target: float = 0.5, tol: float = 0.04,
+                  max_steps: int = 12, sweep: bool = False) -> tuple[Frame, bool]:
+        """Turn the camera (arrow keys) until ``locate_x(frame)`` -> normalised x
+        sits at ``target``. When the thing is not in view: sweep right if
+        ``sweep``, otherwise give up. Returns (last frame, converged)."""
         # measured live: Right arrow moves things LEFT on screen (+1), ~0.7 screen-widths/s
         cam_dir = self.sched.learned.get("cam_dir", 1)
-        last_x = None
-        last_key = None
+        last_x = last_key = last_dur = None
+        strikes = 0                 # consecutive plausible moves the wrong way
+        undone = False
         fr = self.snap()
         for step in range(max_steps):
-            x = self._plate_x(fr)
+            x = locate_x(fr)
             if x is None:
-                # looking away from the plate: sweep in one direction
+                if not sweep:
+                    if last_key is not None and not undone:
+                        # lost it after a turn: turn back once and look again
+                        undone = True
+                        self.inp.hold(["left" if last_key == "right" else "right"], last_dur)
+                        self.sleep(0.3)
+                        fr = self.snap()
+                        last_x = last_key = None
+                        continue
+                    return fr, False
+                # looking away from it: sweep in one direction
                 self.inp.hold(["right"], 0.25)
                 self.sleep(0.3)
                 fr = self.snap()
                 last_x = None
                 continue
-            dx = x - 0.5
-            if abs(dx) <= 0.04:
-                log.info("camera aligned (plate x=%.3f, %d steps)", x, step)
-                return fr
-            # cam_dir=+1: pressing Right moves targets left -> press Right when the target is right of centre
+            dx = x - target
+            if abs(dx) <= tol:
+                log.info("camera aligned (%s x=%.3f, %d steps)", what, x, step)
+                return fr, True
+            # cam_dir=+1: pressing Right moves targets left -> press Right when the target is right of target
             k = "right" if (dx > 0) == (cam_dir > 0) else "left"
-            if last_x is not None and last_key == k and abs(x - 0.5) > abs(last_x - 0.5) + 0.02:
-                cam_dir = -cam_dir          # got worse: our idea of the direction was wrong
-                self.sched.learned["cam_dir"] = cam_dir
-                log.info("camera: flipping direction (cam_dir=%d)", cam_dir)
-                k = "left" if k == "right" else "right"
+            if last_x is not None:
+                moved = x - last_x
+                expect = (-1 if (last_key == "right") == (cam_dir > 0) else 1) * 0.7 * last_dur
+                if abs(moved) > 3 * abs(expect) + 0.06:
+                    # far more than one key press can turn: the camera popped in/out
+                    # against a wall, or a different sign was read -- not a direction clue
+                    log.info("camera: view jumped (%s x %.3f -> %.3f); keeping direction", what, last_x, x)
+                    strikes = 0
+                elif moved * expect < 0 and abs(moved) > 0.02:
+                    strikes += 1
+                    if strikes >= 2:            # twice the wrong way: our idea of the direction was wrong
+                        cam_dir = -cam_dir
+                        self.sched.learned["cam_dir"] = cam_dir
+                        log.info("camera: flipping direction (cam_dir=%d)", cam_dir)
+                        k = "left" if k == "right" else "right"
+                        strikes = 0
+                else:
+                    strikes = 0
             dur = max(0.03, min(0.3, abs(dx) * 1.1))
-            log.info("align step %d: plate x=%.3f -> %s %.2fs", step, x, k, dur)
+            log.info("align step %d: %s x=%.3f -> %s %.2fs", step, what, x, k, dur)
             self.inp.hold([k], dur)
-            last_x, last_key = x, k
+            last_x, last_key, last_dur = x, k, dur
             self.sleep(0.25)
             fr = self.snap()
-        log.warning("camera alignment did not converge")
-        return fr
+        return fr, False
 
     def go_up(self) -> Frame:
         fr = self.guard()
@@ -418,7 +457,10 @@ class Game:
         """Carry the held food into an empty machine and start it. Returns ready_at."""
         if food.floor == "top":
             self.go_up()
-            self.finish_pending(self.snap(), floor="top")
+            if self.finish_pending(self.snap(), floor="top"):
+                # starting it turned the camera: back to the usual view of the boards
+                self.home()
+                self.go_up()
         ax, ay = self.anchor
 
         def locate(f: Frame):
@@ -471,7 +513,13 @@ class Game:
         return max(good) if good else None
 
     def activate(self, food: Food) -> float:
-        """Click the machine's start part (lever/knob/knife) and confirm the timer."""
+        """Click the machine's start part (lever/knob/knife) and confirm the timer.
+
+        After walking, the camera keeps whatever angle it had, so the part can be
+        off-screen or behind the paid buttons: first turn the camera to centre the
+        machine's CLICK sign. Then click the part that pulses green (only a loaded,
+        unstarted machine's part does), and confirm on the sign itself. The older
+        hover search is the last resort."""
         sign = None
         fr = self.snap()
         for _ in range(5):                       # the sign can take a moment to change
@@ -483,6 +531,123 @@ class Game:
                 return time.time() + s
             self.sleep(0.4)
             fr = self.snap()
+        # centre the sign; when it is not in view at all, sweep the camera round to find it
+        fr, sign = self.face_sign(food, sweep=sign is None)
+        for attempt in range(2):
+            found = self._start_part(food, sign)
+            if found is None:
+                break
+            part, how = found
+            nx, ny = part.cx / fr.W, part.cy / fr.H
+            log.info("clicking the %s's %s (%s) at (%.3f, %.3f)", food.machine,
+                     food.start_sign.split()[-1].lower(), how, nx, ny)
+            self.guard()                         # final safety: no purchase window, then click
+            t_click = time.time()
+            self.inp.click(*self.px_to_pts(fr, part.cx, part.cy))
+            self.inp.move(self.inp.Wp * 0.5, self.inp.Hp * 0.85)
+            ready_at = self._confirm_started(food, sign, t_click, part if how == "pulsing" else None)
+            if ready_at is not None:
+                return ready_at
+            log.info("%s did not start after clicking (attempt %d)", food.name, attempt + 1)
+        return self._hover_search(food, sign)
+
+    def face_sign(self, food: Food, sweep: bool = False) -> tuple[Frame, object]:
+        """Turn the camera until the machine's CLICK sign is centred (with
+        ``sweep``, first turn round until it comes into view). Returns the new
+        frame and the sign as seen in it (None if it was not found)."""
+        def sx(f: Frame):
+            s = self._find_sign(f, food.start_sign)
+            return None if s is None else s.cx / f.W
+
+        self.inp.move(self.inp.Wp * 0.5, self.inp.Hp * 0.85)
+        if sweep:
+            log.info("'%s' sign not in view; turning to look for it", food.start_sign)
+        self.center_on(sx, what=food.start_sign.lower(), target=0.5, tol=0.05,
+                       max_steps=26 if sweep else 8, sweep=sweep)
+        self.sleep(0.3)                          # let the camera settle before sampling
+        fr = self.snap()
+        return fr, self._find_sign(fr, food.start_sign)
+
+    def _start_part(self, food: Food, sign) -> tuple[V.Blob, str] | None:
+        """The part to click: the green part that pulses (sampled over ~1.4 s),
+        nearest the CLICK sign. For a pan, a solid green knob below the sign is
+        accepted too (the knob is green whatever the pulse phase)."""
+        frames = self._sample(7)
+        fr = frames[-1]
+        cands = [(p, "pulsing") for p in V.pulsing_parts(frames, self.cfg)]
+        if not cands and food.machine == "pan":
+            cands = [(p, "green") for p in V.green_parts(fr, self.cfg) if sign is None or p.cy > sign.cy]
+        h = max(sign.h, 0.02 * fr.H) if sign is not None else 0.03 * fr.H
+        ref = (sign.cx, sign.cy) if sign is not None else (self.anchor[0] * fr.W, self.anchor[1] * fr.H)
+
+        def ok(p: V.Blob) -> bool:
+            nx, ny = p.cx / fr.W, p.cy / fr.H
+            if not (0.02 < nx < 0.88 and 0.12 < ny < 0.9) or self.inp.in_no_click(nx, ny):
+                return False
+            if sign is not None and sign.x0 - h <= p.cx <= sign.x1 + h and sign.y0 - h <= p.cy <= sign.y1 + h:
+                return False                     # the sign's own lettering
+            return abs(p.cx - ref[0]) <= 18 * h and abs(p.cy - ref[1]) <= 18 * h
+
+        allc = cands
+        cands = [c for c in cands if ok(c[0])]
+        best = min(cands, key=lambda c: math.hypot(c[0].cx - ref[0], c[0].cy - ref[1])) if cands else None
+        boxes = [(p.x0, p.y0, p.x1, p.y1, (0, 255, 255)) for p, _ in allc]
+        if sign is not None:
+            boxes.append((sign.x0, sign.y0, sign.x1, sign.y1, (0, 0, 255)))
+        if best is not None:
+            boxes.append((best[0].x0, best[0].y0, best[0].x1, best[0].y1, (255, 0, 255)))
+        self.save_debug(fr, f"start_{food.machine}", boxes)
+        if best is None:
+            log.info("no pulsing/green %s part found near the sign (%d elsewhere)", food.machine, len(allc))
+        return best
+
+    def _sample(self, n: int, gap: float = 0.2) -> list[Frame]:
+        """``n`` frames ``gap`` seconds apart (7 x 0.2 s covers one ~1.2 s pulse)."""
+        frames = []
+        for i in range(n):
+            frames.append(self.snap())
+            if i < n - 1:
+                self.sleep(gap)
+        return frames
+
+    def _confirm_started(self, food: Food, sign, t_click: float, part=None,
+                         waits=(0.7, 0.7, 0.9, 1.2)) -> float | None:
+        """ready_at from this machine's fresh timer, read on its sign (or anywhere
+        in view when the sign is unknown). When the timer cannot be read (the
+        board's knife chops in front of its screen) it started at the click if the
+        CLICK sign has gone from its place in two reads running, or -- with no sign
+        in view -- if the clicked ``part`` no longer pulses. None: not started."""
+        gone = 0
+        for w in waits:
+            self.sleep(w)
+            f = self.snap()
+            s = self._read_started_timer(f, sign, food)
+            if s is not None:
+                return time.time() + s
+            if sign is not None:
+                gone = 0 if self._sign_still_there(f, food, sign) else gone + 1
+                if gone >= 2:
+                    log.info("%s timer hidden, but the '%s' sign is gone: started", food.name, food.start_sign)
+                    return t_click + food.cook_s
+        if part is not None:
+            pad = 0.02 * f.H
+            still = any(b.x0 - pad <= part.cx <= b.x1 + pad and b.y0 - pad <= part.cy <= b.y1 + pad
+                        for b in V.pulsing_parts(self._sample(7), self.cfg))
+            if not still:
+                log.info("%s timer not readable, but the clicked part stopped pulsing: started", food.name)
+                return t_click + food.cook_s
+        return None
+
+    def _sign_still_there(self, f: Frame, food: Food, sign) -> bool:
+        h = max(sign.h, 20)
+        roi = ((sign.cx - 5 * h) / f.W, (sign.cy - 2.5 * h) / f.H, (sign.cx + 5 * h) / f.W, (sign.cy + 2.5 * h) / f.H)
+        return any(tm.ratio(b.text, food.start_sign) >= 0.7
+                   for b in f.ocr(tuple(max(0.0, min(1.0, v)) for v in roi)))
+
+    def _hover_search(self, food: Food, sign) -> float:
+        """Last resort: hover candidate points until something lights up green,
+        click it, and check for a fresh timer."""
+        fr = self.snap()
         ax, ay = self.anchor
         pts: list[tuple[float, float, str]] = []   # (x px, y px, how)
         seen: set[tuple[int, int]] = set()
@@ -493,15 +658,7 @@ class Game:
                 seen.add(k)
                 pts.append((x, y, how))
 
-        # 1) where the part was last time, relative to the character
-        la = self.sched.learned.get(f"part_{food.machine}")
-        if la:
-            for r in range(0, 4):
-                for i in range(-r, r + 1):
-                    for j in range(-r, r + 1):
-                        if max(abs(i), abs(j)) == r:
-                            add((ax + la[0] + i * 0.025) * fr.W, (ay + la[1] + j * 0.03) * fr.H, "learned")
-        # 2) relative to the CLICK sign (offsets measured from the recordings)
+        # 1) relative to the CLICK sign (offsets measured from the recordings)
         h = max(sign.h, 30.0) if sign is not None else 0.03 * fr.H
         if sign is not None:
             prior = {"toaster": (0.2, -3.5), "pan": (-2.9, 5.6), "board": (0.3, 5.9)}[food.machine]
@@ -510,8 +667,7 @@ class Game:
                     for j in range(-r, r + 1):
                         if max(abs(i), abs(j)) == r:
                             add(sign.cx + (prior[0] + i * 0.8) * h, sign.cy + (prior[1] + j * 0.8) * h, "sign")
-        # 3) a grid around the character, nearest first (the part of the machine
-        #    we are standing at is the closest clickable one)
+        # 2) a grid around the character, nearest first
         grid = [(ax + i * 0.03, ay + j * 0.04) for i in range(-9, 10) for j in range(-9, 5)]
         grid.sort(key=lambda p: math.hypot(p[0] - ax, (p[1] - ay) * 0.8))
         for gx, gy in grid:
@@ -529,23 +685,13 @@ class Game:
             after = V.hover_green(self.snap().img[y0:y1, x0:x1], self.cfg)
             if after - base >= max(400, self.cfg["hover_min_delta_frac"] * fr.W * fr.H):
                 log.info("hover hit for %s (%s) at (%.3f, %.3f) [+%d green px]", food.machine, how, nx, ny, after - base)
-                # final safety: no purchase window, then click
-                self.guard()
+                self.guard()                     # final safety: no purchase window, then click
+                t_click = time.time()
                 self.inp.click(xp, yp)
                 self.inp.move(self.inp.Wp * 0.5, self.inp.Hp * 0.85)
-                for wait in (0.9, 0.8, 0.8):
-                    self.sleep(wait)
-                    fr2 = self.snap()
-                    s = self._read_started_timer(fr2, None, food)   # a fresh timer anywhere in view
-                    if s is not None:
-                        self.sched.learned[f"part_{food.machine}"] = [round(nx - ax, 3), round(ny - ay, 3)]
-                        self.sched.save()
-                        return time.time() + s
-                if sign is not None and self._find_sign(fr2, food.start_sign) is None:
-                    # sign gone, timer unreadable: assume it started now
-                    self.sched.learned[f"part_{food.machine}"] = [round(nx - ax, 3), round(ny - ay, 3)]
-                    return time.time() + food.cook_s
-                fr = fr2
+                ready_at = self._confirm_started(food, sign, t_click, waits=(0.9, 0.8, 0.8))
+                if ready_at is not None:
+                    return ready_at
         self.inp.move(self.inp.Wp * 0.5, self.inp.Hp * 0.85)
         raise NeedRecovery(f"could not find the {food.start_sign.split()[-1].lower()} to click")
 

@@ -224,6 +224,87 @@ def machine_targets(frame: Frame, machine: str, cfg: dict) -> list[Target]:
     return out
 
 
+def green_parts(frame: Frame, cfg: dict) -> list[Blob]:
+    """Solid green parts in view, biggest first. A loaded but unstarted pan's
+    knob glows solid green (measured live: H 55-63, S 100-150, V 100-160) until
+    it is clicked; empty pans' knobs are dark blue. Thin green sign lettering
+    is removed by an opening, and the paid buttons are masked out."""
+    lo, hi = cfg["part_hsv"]
+    hsv = cv2.cvtColor(frame.img, cv2.COLOR_BGR2HSV)
+    m = cv2.inRange(hsv, np.array(lo, np.uint8), np.array(hi, np.uint8))
+    m[: int(0.11 * frame.H)] = 0
+    for r in cfg["screen"]["no_click"]:
+        x0, y0, x1, y1 = frame.roi(r)
+        m[y0:y1, x0:x1] = 0
+    k = max(5, int(0.008 * frame.H) | 1)          # ~15 px at 1964 px tall
+    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((k, k), np.uint8))
+    n, _lab, st, cen = cv2.connectedComponentsWithStats(m)
+    min_area = cfg["part_min_area_frac"] * frame.W * frame.H
+    out = []
+    for i in range(1, n):
+        x, y, w, h, a = (int(v) for v in st[i])
+        if a >= min_area and a / float(w * h) >= 0.45:
+            out.append(Blob(a, int(cen[i][0]), int(cen[i][1]), x, y, x + w, y + h))
+    return sorted(out, key=lambda b: -b.area)
+
+
+def pulsing_parts(frames: list[Frame], cfg: dict) -> list[Blob]:
+    """Green parts whose brightness pulses across ``frames`` (a still camera,
+    frames ~0.2 s apart covering at least one ~1.2 s pulse), biggest first.
+
+    A loaded machine's start part pulses green until it is clicked (measured
+    live on the pan knob: V 69..117, H 57..74). Static greens -- sign lettering,
+    timer digits, the kiwi, lettuce -- do not; a timer digit that changes is not
+    green in every frame, so it is excluded too."""
+    lo, hi = (np.array(v, np.uint8) for v in cfg["pulse_hsv"])
+    s = 0.5                                     # half resolution is plenty
+    green_all = None
+    vmin = vmax = None
+    for f in frames:
+        hsv = cv2.cvtColor(cv2.resize(f.img, None, fx=s, fy=s, interpolation=cv2.INTER_AREA), cv2.COLOR_BGR2HSV)
+        g = cv2.inRange(hsv, lo, hi) > 0
+        v = hsv[..., 2]
+        if green_all is None:
+            green_all, vmin, vmax = g, v.copy(), v.copy()
+        else:
+            green_all &= g
+            np.minimum(vmin, v, out=vmin)
+            np.maximum(vmax, v, out=vmax)
+    if green_all is None:
+        return []
+    m = (green_all & ((vmax.astype(np.int16) - vmin) >= cfg["pulse_min_dv"])).astype(np.uint8) * 255
+    h, w = m.shape
+    m[: int(0.11 * h)] = 0
+    for r in cfg["screen"]["no_click"]:
+        x0, y0, x1, y1 = int(r[0] * w), int(r[1] * h), int(r[2] * w), int(r[3] * h)
+        m[y0:y1, x0:x1] = 0
+    m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    m = cv2.morphologyEx(m, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+    n, lab, st, _cen = cv2.connectedComponentsWithStats(m)
+    min_area = cfg["pulse_min_area_frac"] * w * h
+    # where a click may land (the same limits Game uses before clicking)
+    ok = np.zeros((h, w), bool)
+    ok[int(0.12 * h):int(0.9 * h), int(0.02 * w):int(0.88 * w)] = True
+    for r in cfg["screen"]["no_click"]:
+        x0, y0, x1, y1 = int(r[0] * w), int(r[1] * h), int(r[2] * w), int(r[3] * h)
+        ok[y0:y1, x0:x1] = False
+    out = []
+    for i in range(1, n):
+        x, y, bw, bh, a = (int(v) for v in st[i])
+        if a < min_area:
+            continue
+        # cx, cy: a point ON the part inside the clickable area, as central as possible
+        # (a long part like the knife can reach under the bottom limit)
+        ys, xs = np.nonzero((lab == i) & ok)
+        if len(xs) == 0:
+            continue
+        mx, my = xs.mean(), ys.mean()
+        j = int(np.argmin((xs - mx) ** 2 + (ys - my) ** 2))
+        out.append(Blob(int(a / s / s), int(xs[j] / s), int(ys[j] / s),
+                        int(x / s), int(y / s), int((x + bw) / s), int((y + bh) / s)))
+    return sorted(out, key=lambda b: -b.area)
+
+
 def hover_green(img: np.ndarray, cfg: dict) -> int:
     """Count of strongly green pixels (hover-highlighted part) in an image crop."""
     lo, hi = cfg["hover_hsv"]

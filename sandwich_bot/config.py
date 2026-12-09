@@ -69,6 +69,13 @@ DEFAULTS: dict = {
     "highlight_min_area_frac": 0.0006,   # of screen area (≈3.5k px at 3024x1964)
     "hover_hsv": [[45, 90, 70], [85, 255, 255]],
     "hover_min_delta_frac": 0.00008,     # green pixels gained when hovering a part
+    # a loaded-but-unstarted pan's knob pulses dark<->bright green (live: H 58-71, S 115-150, V 60-160)
+    "part_hsv": [[50, 70, 40], [82, 220, 215]],
+    "part_min_area_frac": 0.002,         # ≈12k px at 3024x1964 (the knob up close is ≈85k)
+    # a machine's start part pulses green until clicked: green in every frame, V swinging by >= pulse_min_dv
+    "pulse_hsv": [[48, 35, 40], [88, 255, 240]],
+    "pulse_min_dv": 20,
+    "pulse_min_area_frac": 0.0004,       # ≈2.4k px (the toaster's lever bar is ≈7k)
     # ---------------------------------------------------------------- timing
     "timing": {
         "lever_hold_s": 0.35,
