@@ -157,6 +157,35 @@ class Scheduler:
         self.slots[machine] = new
         self.save()
 
+    # ------------------------------------------------- one machine at a time
+    # Toasters and pans are tracked by position: slot k is the k-th machine of its
+    # row as seen from its hub (left to right), so a timer read on a machine and
+    # the machine the bot walks to are the same one.
+    def set_machine(self, machine: str, k: int, ready_at: float | None, save: bool = True):
+        """Machine k's state: busy until ``ready_at`` (a past time: free), or None (unknown)."""
+        self.slots[machine][k] = ready_at
+        if save:
+            self.save()
+
+    def free_machines(self, machine: str, now: float | None = None) -> list[int]:
+        """Indexes of machines known to be free, the longest-free first."""
+        now = now or time.time()
+        s = self.slots[machine]
+        free = [k for k, r in enumerate(s) if r is not None and r + self.margin <= now]
+        return sorted(free, key=lambda k: s[k])
+
+    def unknown_machines(self, machine: str) -> list[int]:
+        return [k for k, r in enumerate(self.slots[machine]) if r is None]
+
+    def next_machine(self, machine: str, now: float | None = None) -> tuple[int, float] | None:
+        """The machine of this type that frees first (by a timer actually read) -> (k, time)."""
+        now = now or time.time()
+        known = [(max(now, r + self.margin), k) for k, r in enumerate(self.slots[machine]) if r is not None]
+        if not known:
+            return None
+        t, k = min(known)
+        return k, t
+
     def presume_busy(self, machine: str, recheck_s: float, now: float | None = None):
         """Looked but no free machine of this type was visible: what we took for
         free (an expired timer, perhaps a misread) becomes unknown, and unknowns

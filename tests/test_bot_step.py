@@ -25,7 +25,9 @@ def b(tmp_path, monkeypatch):
     o.once_done = set()
     o.started_up = True
     o.held_failures = 0
-    o.game = types.SimpleNamespace(scan_ground=lambda: None, scan_top=lambda: None)
+    o.game = types.SimpleNamespace(scan_ground=lambda: None, scan_top=lambda: None, scan=lambda m: None,
+                                   pending={"toaster": set(), "pan": set(), "board": set()}, rescan=set(),
+                                   scanned_at={"toaster": NOW, "pan": NOW}, row_expected=lambda m: None)
     o.idle_until, o.trip, o._drop_held = Calls(), Calls(), Calls()
     # every machine busy for an hour unless a test says otherwise
     for m in o.sched.slots:

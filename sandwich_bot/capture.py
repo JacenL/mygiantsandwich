@@ -45,6 +45,9 @@ class Frame:
         self.ts = ts if ts is not None else time.time()
         self.H, self.W = img.shape[:2]
         self._full: list[TextBox] | None = None
+        # False when another app was in front at capture time (e.g. the desktop while
+        # Roblox opens): such a frame is never acted on or saved (see Game.snap)
+        self.roblox = True
 
     # normalised <-> pixel helpers
     def px(self, nx: float, ny: float) -> tuple[int, int]:

@@ -1,0 +1,64 @@
+"""The plot's layout and the standard camera, measured live (2026-12-10).
+
+Everything that depends on where the camera points is calibrated for one
+*standard view*, which the bot restores itself (Game.normalize_camera):
+
+* zoom: held all the way in with I -- the game stops it at a fixed distance,
+  which is also where a fresh join starts;
+* tilt: the 'Collect' label over the plate at ``COLLECT_Y`` of the screen
+  height when standing at the lever (a fresh join's default);
+* yaw: squared on the plate from the lever (Game.align_camera).
+
+Routes start at the lever (Home). Its spot is walled in at both sides, so a
+sideways step always stops at the same place; from there a short walk forward
+reaches a *hub* beside the sandwich, from where one whole row of machines faces
+the camera: the toasters from the left hub, the pans from the right one.
+"""
+from __future__ import annotations
+
+# ---------------------------------------------------------------- standard view
+COLLECT_Y = 0.345            # Collect label y at Home (fresh join: 0.341-0.348)
+COLLECT_Y_TOL = 0.015
+COLLECT_H_MIN = 0.020        # label text height below this: zoomed out (standard 0.022-0.026)
+PITCH_PER_PT = 0.0007        # label y change per point of vertical right-drag (dy > 0 moves it up)
+DRAG_AT = (0.70, 0.62)       # drags start here: open 3D view, clear of the chat window and prompts
+ZOOM_IN_S = 0.6              # holding I this long always reaches the game's zoom limit
+ALIGN_TOL = 0.04             # arrow keys: one tap turns 2-4 degrees, so no finer than this
+YAW_FINE_TOL = 0.008         # routes: then squared to well under a degree with small mouse drags
+TURN_DEG_PER_S = 133.0       # arrow-key camera turn rate (a full circle in 2.7 s, measured upstairs)
+
+# ----------------------------------------------------------------------- hubs
+# key holds from the lever (camera squared on the plate). The sideways step ends
+# against the lever spot's wall (0.5 s and 1.0 s land on the same place).
+HUB_ROUTE = {
+    "toaster": (("a", 0.6), ("w", 1.0)),
+    # one step further right: from beside the plate the sandwich's flag hides pan 2
+    "pan": (("d", 0.6), ("w", 1.0), ("d", 0.4)),
+}
+MACHINE_SIDE = {"toaster": "left", "pan": "right"}
+
+# camera turn at the hub before reading the row: a right-drag of this many points
+# (> 0 = right; ~0.1 degree a point)
+HUB_VIEW_DRAG = {"toaster": 0, "pan": 200}
+TURN_PTS_PER_X = 1200.0      # drag points that move a machine's screen across the view (measured ~1100-1300)
+# where the row's screens sit in the hub view (normalised x, machine 0 first);
+# None: not measured yet -- learned from the first view that shows the whole row
+ROW_EXPECTED: dict[str, list[float] | None] = {
+    # measured 2026-12-10 (three reads of the left hub agreed within 0.01)
+    "toaster": [0.078, 0.246, 0.365, 0.464, 0.558],
+    # right hub, turned right 200 points: five INSERT FOOD
+    "pan": [0.224, 0.354, 0.473, 0.603, 0.788],
+}
+# their text heights in that view (fraction of the screen height): the row's
+# nearest machine has much the biggest screen, which pins down which is which
+ROW_HEIGHTS: dict[str, list[float]] = {
+    "toaster": [0.076, 0.041, 0.027, 0.019, 0.018],
+    "pan": [0.020, 0.016, 0.019, 0.028, 0.052],
+}
+ROW_ROI = (0.0, 0.15, 0.885, 0.65)   # the screens' band in a hub view (paid buttons excluded)
+ROW_MIN_H = 0.010                    # shorter text is a far-away plot's screen
+
+# routes from the hub: turn to face the machine, then walk straight at it
+WALK_MAX_S = 3.5                     # learning: give up when no prompt shows by then
+WALK_EXTRA_S = 0.12                  # keep walking this long after the prompt first shows
+CENTER_TOL = 0.025                   # machine screen this close to the middle counts as faced

@@ -11,12 +11,13 @@ import math
 import statistics
 import time
 
+from . import layout as L
 from . import roblox
 from . import textmatch as tm
 from . import vision as V
 from .capture import Frame, snap
 from .config import FOOD_BY_MACHINE, FOODS, Food
-from .inputs import Controller, Inputs
+from .inputs import Controller, Inputs, NotFocused
 from .notify import notify
 from .scheduler import Scheduler
 
@@ -51,6 +52,11 @@ class NoFreeMachine(Exception):
     """Holding food but no empty machine of that type could be found."""
 
 
+class MachineBusy(Exception):
+    """The machine walked to is running after all (its prompt says Finish Food);
+    its timer, when read, is already recorded."""
+
+
 def _distinct(ready_ats: list, n: int, now: float | None = None) -> list[float]:
     """Machine ready-times from several readings: one machine read in two views
     agrees within ~1 s (two machines can be 8 s apart). Readings may be
@@ -75,6 +81,19 @@ def _distinct(ready_ats: list, n: int, now: float | None = None) -> list[float]:
     if len(groups) > n:
         groups = sorted(groups, key=lambda g: -len(g))[:n]
     return sorted(sum(r for r, _ in g) / len(g) for g in groups)
+
+
+def _is_finish(p) -> bool:
+    """A running machine's 'Finish Food' prompt (never pressed: it sells Robux)."""
+    return p is not None and "finish" in (p.raw + " " + p.obj).lower()
+
+
+def _sign_txt(sg) -> str:
+    if sg is None:
+        return "?"
+    if sg.kind == "timer":
+        return f"{sg.seconds // 60}m"
+    return "FREE" if sg.kind == "free" else "CLICK"
 
 
 def _merge_ground(view_signs: list, view_ts: list[float], mid0: float, width: float = 3024.0):
@@ -129,13 +148,31 @@ class Game:
         self.scanned_at: dict[str, float] = {}   # floor -> time of the last timer scan
         self._home_post: float | None = None      # inputs' last_post when Home last finished
         self._lever_sig = None                     # (Prompt, text pixels) of the last 'Pull Lever' read
+        # machines loaded but never started ('CLICK ...' on their screen), by type
+        self.pending: dict[str, set[int]] = {"toaster": set(), "pan": set(), "board": set()}
+        self.rescan: set[str] = set()              # rows whose states may be wrong: read again soon
+        self._pending_tries: dict[tuple[str, int], int] = {}
+        # yaw bookkeeping: mouse-drag points turned since the camera was last squared
+        # precisely (undone at Home); None once arrow keys turned it (squared again then)
+        self._yaw_drag: int | None = None
         for k in [k for k in sched.learned if k.startswith("part_")]:
             sched.learned.pop(k)
         self.last_input_time = time.time()
 
     # ---------------------------------------------------------------- basics
     def snap(self) -> Frame:
-        return snap()
+        """A screen capture, flagged ``roblox=False`` unless Roblox was the active app
+        both before and after it (a capture during a Space switch or with another
+        app in front may show the desktop: it is never acted on or saved)."""
+        before = roblox.frontmost_is_roblox()
+        fr = snap()
+        fr.roblox = before and roblox.frontmost_is_roblox()
+        return fr
+
+    @staticmethod
+    def is_roblox(fr: Frame) -> bool:
+        """A capture of Roblox itself (its top bar on screen, Roblox in front)."""
+        return getattr(fr, "roblox", True) and V.hud_present(fr)
 
     def sleep(self, s: float):
         """Interruptible sleep (pause/stop take effect within ~50 ms)."""
@@ -147,11 +184,25 @@ class Game:
     def px_to_pts(self, fr: Frame, x: float, y: float) -> tuple[float, float]:
         return self.inp.to_points(x, y, fr.W, fr.H)
 
+    def click_world(self, fr: Frame, x: float, y: float) -> bool:
+        """Click something in the 3D view at pixel (x, y) of ``fr`` -- unless a prompt
+        panel is there, in that frame or a fresh one (Roblox lets a click trigger a
+        prompt, and a running machine's 'Finish Food' opens a Robux purchase)."""
+        fresh = self.guard()                     # also: no purchase window or dialog open
+        for f in (fr, fresh):
+            if V.on_prompt_panel(f, x, y):
+                log.warning("not clicking at (%.3f, %.3f): a prompt panel is there", x / fr.W, y / fr.H)
+                return False
+        self.inp.click(*self.px_to_pts(fr, x, y))
+        return True
+
     def save_debug(self, fr: Frame, tag: str, boxes=(), stamp: bool = True):
         """Save a half-size copy of a Roblox frame, optionally with (x0, y0, x1, y1, bgr)
         boxes. ``stamp=False`` keeps one file per tag (the latest), for frequent views."""
         if not self.debug_dir:
             return
+        if not self.is_roblox(fr):
+            return               # never save anything but Roblox's own screen
         import os
         import cv2
         os.makedirs(self.debug_dir, exist_ok=True)
@@ -171,6 +222,12 @@ class Game:
         fr = fr or self.snap()
         if V.in_game(fr):
             return fr        # a purchase window or disconnect box always dims the HUD
+        if not getattr(fr, "roblox", True):
+            # another app was in front: its text ('purchase', 'disconnected' in a
+            # browser or editor) must never be taken for a Roblox dialog
+            raise NotFocused("Roblox was not in front for that capture")
+        if not V.hud_present(fr):
+            return fr        # loading screen or the like: no in-game dialog possible
         pw = V.purchase_window(fr)
         if pw is not None:
             self.close_purchase(fr, pw)
@@ -190,6 +247,8 @@ class Game:
 
     def close_purchase(self, fr: Frame, pw: V.PurchaseWindow):
         """The ONLY interaction ever allowed with a purchase window: its X."""
+        if not self.is_roblox(fr):
+            raise NotFocused("not a Roblox screen: no dialog to close")
         self.sched.count("purchase_windows")
         self.save_debug(fr, "purchase_window")
         for attempt in range(3):
@@ -208,6 +267,8 @@ class Game:
             self.inp.move(self.inp.Wp * 0.5, self.inp.Hp * 0.85)  # park cursor away from the dialog
             time.sleep(1.0)
             fr = self.snap()
+            if not self.is_roblox(fr):
+                raise NotFocused("Roblox left the front while closing a purchase window")
             pw = V.purchase_window(fr)
         if pw is not None:
             self.ctl.stop("purchase window would not close")
@@ -274,15 +335,17 @@ class Game:
             if not roblox.frontmost_is_roblox():
                 raise NeedRecovery("could not bring Roblox to the front")
 
-    def home(self) -> Frame:
-        """Teleport to the lever; verified by the 'Pull Lever' prompt."""
+    def home(self, check_view: bool = True) -> Frame:
+        """Teleport to the lever; verified by the 'Pull Lever' prompt. The camera is
+        squared on the plate, and (``check_view``) put back to the standard zoom and
+        tilt if something changed them."""
         if self._home_post is not None and self.inp.last_post == self._home_post:
             # nothing sent since the last Home: still there if the prompt shows and
             # the plate is centred (the user may have turned the camera while paused)
             fr = self.guard()
             p = V.find_prompt(fr)
             x = self._plate_x(fr) if p and p.action == "Pull Lever" else None
-            if x is not None and abs(x - 0.5) <= 0.04:
+            if x is not None and abs(x - 0.5) <= L.ALIGN_TOL:
                 return fr
         self._home_post = None
         for attempt in range(4):
@@ -302,12 +365,91 @@ class Game:
                 fr = self.snap()
                 p = V.find_prompt(fr)
             if p and p.action == "Pull Lever":
-                # Home does not reset the camera: square it up on the sandwich
-                fr = self.align_camera()
+                # Home does not reset the camera: turn back what routes turned (drags
+                # add up exactly), then check it is square on the sandwich
+                if self._yaw_drag:
+                    self.yaw_drag(-self._yaw_drag, fr)
+                    self.sleep(0.2)
+                    fr = self.snap()
+                fr = self._square_at_home(fr)
+                if check_view and self.view_off(fr):
+                    fr = self.normalize_camera("zoom or tilt changed")
                 self._home_post = self.inp.last_post
                 return fr
             log.info("home: no Pull Lever prompt yet (attempt %d) %s", attempt + 1, p)
         raise NeedRecovery("Home did not reach the lever")
+
+    def _square_at_home(self, fr: Frame) -> Frame:
+        """At the lever: square the camera on the plate. When it was squared precisely
+        before and only turned by drags since (turned back exactly), that is kept
+        when the plate cannot be seen -- held food hides it from the lever, and a
+        guess from a hidden plate is several degrees off."""
+        if self._yaw_drag == 0:
+            c = V.find_collect(fr)
+            if c is None or c.h < 0.014 * fr.H:
+                return fr
+            dx = c.x / fr.W - 0.5
+            if abs(dx) <= 2 * L.YAW_FINE_TOL:
+                return fr
+            if abs(dx) <= L.ALIGN_TOL:
+                return self.fine_yaw(fr)
+        return self.align_camera()
+
+    def invalidate_home(self):
+        """The next Home teleports and checks the view again (e.g. after a pause:
+        the user may have moved the character or the camera)."""
+        self._home_post = None
+
+    # ------------------------------------------------------- standard view
+    @staticmethod
+    def view_off(fr: Frame) -> str | None:
+        """At the lever: why the camera is not in the standard view (zoom or tilt
+        changed, e.g. by a trackpad scroll), or None. Unknown when the Collect label
+        is not read (held food can hide it): then None."""
+        c = V.find_collect(fr)
+        if c is None or c.h < 0.012 * fr.H:
+            return None
+        if c.h < L.COLLECT_H_MIN * fr.H:
+            return f"zoomed out (label height {c.h / fr.H:.3f})"
+        if abs(c.y / fr.H - L.COLLECT_Y) > 2.5 * L.COLLECT_Y_TOL:
+            return f"tilted (label at y={c.y / fr.H:.3f})"
+        return None
+
+    def normalize_camera(self, why: str = "") -> Frame:
+        """Put the camera in the standard view everything is calibrated for: zoom
+        in to the game's limit (I), tilt until the Collect label sits at its usual
+        height (right-drag from open 3D view), square the yaw on the plate."""
+        log.info("camera: standard view%s", f" ({why})" if why else "")
+        self.inp.hold(["i"], L.ZOOM_IN_S)
+        self.sleep(0.3)
+        self._home_post = None
+        fr = self.home(check_view=False)
+        lost = 0
+        for _ in range(8):
+            c = V.find_collect(fr)
+            if c is None or c.h < 0.012 * fr.H:
+                # label out of view: tilted far up or down. Look flatter first (a
+                # top-down view hides it), then the other way
+                if lost >= 4:
+                    log.warning("camera: Collect label not found; tilt left as it is")
+                    break
+                dy = -200 if lost < 2 else 300
+                lost += 1
+            else:
+                off = c.y / fr.H - L.COLLECT_Y
+                if abs(off) <= L.COLLECT_Y_TOL:
+                    break
+                dy = max(-300.0, min(300.0, off / L.PITCH_PER_PT))
+            self.inp.right_drag(0, dy, at=L.DRAG_AT)
+            self.inp.move(self.inp.Wp * 0.5, self.inp.Hp * 0.85)
+            self.sleep(0.35)
+            fr = self.snap()
+        fr = self.align_camera()               # tilting can shift the plate sideways a little
+        c = V.find_collect(fr)
+        log.info("camera: Collect label at %s", None if c is None else
+                 f"({c.x / fr.W:.3f}, {c.y / fr.H:.3f}) h={c.h / fr.H:.4f}")
+        self._home_post = self.inp.last_post
+        return fr
 
     def _plate_x(self, fr: Frame) -> float | None:
         """Screen x (0..1) of the pedestal/plate: the Collect label, or the
@@ -331,15 +473,18 @@ class Game:
         self.sleep(0.5)
         return True
 
-    def align_camera(self, max_steps: int = 24) -> Frame:
-        """Turn the camera (arrow keys) until the 'Collect' label over the
-        sandwich plate is centred, i.e. the standard view from the lever."""
+    def align_camera(self, max_steps: int = 24, fine: bool = True) -> Frame:
+        """Turn the camera until the 'Collect' label over the sandwich plate is
+        centred, i.e. the standard view from the lever: arrow keys while far off,
+        then (``fine``) small mouse drags to well under a degree."""
         fr, ok = self.center_on(self._plate_x, what="plate", max_steps=max_steps, sweep=True)
         if not ok:
             log.warning("camera alignment did not converge")
+        elif fine:
+            fr = self.fine_yaw(fr)
         return fr
 
-    def center_on(self, locate_x, *, what: str, target: float = 0.5, tol: float = 0.04,
+    def center_on(self, locate_x, *, what: str, target: float = 0.5, tol: float = L.ALIGN_TOL,
                   max_steps: int = 12, sweep: bool = False) -> tuple[Frame, bool]:
         """Turn the camera (arrow keys) until ``locate_x(frame)`` -> normalised x
         sits at ``target``. When the thing is not in view: sweep right if
@@ -364,6 +509,7 @@ class Game:
                     if last_key is not None and not undone:
                         # lost it after a turn: turn back once and look again
                         undone = True
+                        self._yaw_drag = None
                         self.inp.hold(["left" if last_key == "right" else "right"], last_dur)
                         self.sleep(0.3)
                         fr = self.snap()
@@ -371,6 +517,7 @@ class Game:
                         continue
                     return fr, False
                 # looking away from it: sweep in one direction
+                self._yaw_drag = None
                 self.inp.hold(["right"], 0.25)
                 self.sleep(0.3)
                 fr = self.snap()
@@ -402,6 +549,7 @@ class Game:
                     strikes = 0
             dur = max(0.03, min(0.3, abs(dx) * 1.1))
             log.info("align step %d: %s x=%.3f -> %s %.2fs", step, what, x, k, dur)
+            self._yaw_drag = None
             self.inp.hold([k], dur)
             last_x, last_key, last_dur = x, k, dur
             self.sleep(0.25)
@@ -424,6 +572,7 @@ class Game:
     def rotate(self, direction: int = 1, ms: float | None = None):
         """Turn the camera (arrow keys; right-drag fallback via config). The
         default 350 ms is ~25 degrees (measured live: ~0.8 screen-widths/s)."""
+        self._yaw_drag = None
         if self.cfg.get("rotate_method", "keys") == "drag":
             self.inp.right_drag(self.cfg.get("rotate_drag_pts", 120) * direction)
         else:
@@ -490,9 +639,10 @@ class Game:
             fr = self.home()
         else:
             # at the lever, but a scan may have left the camera turned: square it up
-            # (the label is read near the plate, and buying walks straight ahead)
+            # (the label is read near the plate, and buying walks straight ahead) --
+            # precisely, while the plate can be seen: the food bought next hides it
             x = self._plate_x(fr)
-            if x is None or abs(x - 0.5) > 0.04:
+            if x is None or abs(x - 0.5) > (2 * L.YAW_FINE_TOL if self._yaw_drag != 0 else L.ALIGN_TOL):
                 fr = self.align_camera()
         # something good may already be waiting (left over from an earlier roll)
         lab = V.read_label(fr)
@@ -666,7 +816,21 @@ class Game:
 
     # ------------------------------------------------------------ delivering
     def deliver(self, food: Food) -> float:
-        """Carry the held food into an empty machine and start it. Returns ready_at."""
+        """Carry the held food into an empty machine and start it. Returns ready_at.
+        Toasters and pans go to a known free machine along its route when their row
+        is mapped (deliver_row); otherwise the machine is found by sight."""
+        if self.row_expected(food.machine) is not None:
+            return self.deliver_row(food)
+        ready_at = self._deliver_by_sight(food)
+        self.sched.started(food.machine, ready_at)
+        self.sched.count("delivered", food=food.key)
+        log.info("started %s -> ready in %d min | %s", food.name, int((ready_at - time.time()) / 60),
+                 self.sched.summary())
+        return ready_at
+
+    def _deliver_by_sight(self, food: Food) -> float:
+        """Walk to any glowing empty machine of the held food's type (steering on the
+        screen), insert, start. Returns ready_at; no bookkeeping."""
         if food.floor == "top":
             self.go_up()
             if self.finish_pending(self.snap(), floor="top"):
@@ -686,8 +850,10 @@ class Game:
             return b.cx / f.W, (b.y1 - 0.25 * (b.y1 - b.y0)) / f.H
 
         def arrived(f: Frame):
+            # 'Insert' shows at every empty machine while holding food; only the
+            # ones that take this food glow
             p = V.find_prompt(f)
-            return bool(p and p.action == "Insert")
+            return bool(p and p.action == "Insert" and V.glow_at(f, self.cfg, p.x, p.y))
 
         if food.floor == "ground":
             fr = self.servo(locate, arrived, search_rotations=0)
@@ -718,25 +884,21 @@ class Game:
             raise NeedRecovery(f"could not reach an empty {food.machine}")
         for attempt in range(3):
             if self.press_e("Insert"):
-                break
-            # a neighbour's prompt (e.g. a running machine's 'Finish Food') took over:
-            # step a little and walk up to the empty one again
-            self.inp.hold(["s"], 0.15)
+                self.sleep(0.6)
+                if not V.holding_food(self.snap()):
+                    break
+                log.info("Insert did not take the %s (another kind of machine); stepping back", food.name)
+                self.inp.hold(["s"], 0.35)
+            else:
+                # a neighbour's prompt (e.g. a running machine's 'Finish Food') took
+                # over: step a little and walk up to the empty one again
+                self.inp.hold(["s"], 0.15)
             fr = self.servo(locate, arrived, max_steps=12, search_rotations=0)
             if fr is None:
                 raise NeedRecovery("Insert prompt vanished")
         else:
-            raise NeedRecovery("Insert prompt kept switching to another machine")
-        self.sleep(0.6)
-        fr = self.snap()
-        if V.holding_food(fr):
-            raise NeedRecovery("still holding food after Insert")
-        ready_at = self.activate(food)
-        self.sched.started(food.machine, ready_at)
-        self.sched.count("delivered", food=food.key)
-        log.info("started %s -> ready in %d min | %s", food.name, int((ready_at - time.time()) / 60),
-                 self.sched.summary())
-        return ready_at
+            raise NeedRecovery("could not put the food into a machine that takes it")
+        return self.activate(food)
 
     def _find_sign(self, fr: Frame, text: str):
         hits = [b for b in fr.text if tm.ratio(b.text, text) >= 0.7]
@@ -777,17 +939,27 @@ class Game:
             fr = self.snap()
         # centre the sign; when it is not in view at all, sweep the camera round to find it
         fr, sign = self.face_sign(food, sweep=sign is None)
-        for attempt in range(2):
+        backed = 0
+        for attempt in range(4):
             found = self._start_part(food, sign)
+            if found is None and backed < 2:
+                # too close (a pan's knob is in front of it, below the view when
+                # standing at the pan): step back and look again
+                backed += 1
+                log.info("no %s in view; stepping back to look again", food.start_sign.split()[-1].lower())
+                self.inp.hold(["s"], 0.35)
+                self.sleep(0.3)
+                fr, sign = self.face_sign(food, sweep=False)
+                continue
             if found is None:
                 break
             part, how = found
             nx, ny = part.cx / fr.W, part.cy / fr.H
             log.info("clicking the %s's %s (%s) at (%.3f, %.3f)", food.machine,
                      food.start_sign.split()[-1].lower(), how, nx, ny)
-            self.guard()                         # final safety: no purchase window, then click
             t_click = time.time()
-            self.inp.click(*self.px_to_pts(fr, part.cx, part.cy))
+            if not self.click_world(fr, part.cx, part.cy):
+                break
             self.inp.move(self.inp.Wp * 0.5, self.inp.Hp * 0.85)
             ready_at = self._confirm_started(food, sign, t_click, part if how == "pulsing" else None)
             if ready_at is not None:
@@ -948,9 +1120,9 @@ class Game:
             after = V.hover_green(self.snap().img[y0:y1, x0:x1], self.cfg)
             if after - base >= max(400, self.cfg["hover_min_delta_frac"] * fr.W * fr.H):
                 log.info("hover hit for %s (%s) at (%.3f, %.3f) [+%d green px]", food.machine, how, nx, ny, after - base)
-                self.guard()                     # final safety: no purchase window, then click
                 t_click = time.time()
-                self.inp.click(xp, yp)
+                if not self.click_world(fr, x, y):
+                    continue
                 self.inp.move(self.inp.Wp * 0.5, self.inp.Hp * 0.85)
                 ready_at = self._confirm_started(food, sign, t_click, waits=(0.9, 0.8, 0.8))
                 if ready_at is not None:
@@ -958,7 +1130,7 @@ class Game:
         self.inp.move(self.inp.Wp * 0.5, self.inp.Hp * 0.85)
         raise NeedRecovery(f"could not find the {food.start_sign.split()[-1].lower()} to click")
 
-    def finish_pending(self, fr: Frame, floor: str, peek: bool = False) -> bool:
+    def finish_pending(self, fr: Frame, floor: str, peek: bool = False, record: bool = True) -> float | None:
         """A machine on this floor shows 'CLICK LEVER/KNOB/KNIFE' (loaded but never
         started, e.g. after an interrupted trip): walk to it and start it.
 
@@ -980,7 +1152,7 @@ class Game:
                 if pend:
                     break
         if not pend:
-            return False
+            return None
         key, _ = max(pend, key=lambda kb: kb[1].h)
         food = FOODS[key]
         log.warning("found a loaded but unstarted %s; starting it", food.machine)
@@ -999,14 +1171,474 @@ class Game:
         got = self.servo(locate, arrived, max_steps=25, search_rotations=0)
         if got is None:
             log.warning("could not reach the unstarted %s", food.machine)
-            return False
+            return None
         ready_at = self.activate(food)
-        self.sched.started(food.machine, ready_at)
+        if record:
+            if self.row_expected(food.machine) is not None:
+                self.rescan.add(food.machine)     # which one it was is not known: read the row later
+            self.sched.started(food.machine, ready_at)
         log.info("started pending %s -> ready in %d min", food.name, int((ready_at - time.time()) / 60))
+        return ready_at
+
+    # ----------------------------------------------------- rows and routes
+    def row_expected(self, machine: str) -> list[float] | None:
+        """Where the row's screens sit in its hub view (None: row not mapped)."""
+        if machine not in L.HUB_ROUTE:
+            return None
+        return self.sched.learned.get("row_expected", {}).get(machine) or L.ROW_EXPECTED.get(machine)
+
+    def turn(self, seconds: float):
+        """Turn the camera with the arrow keys: ``seconds`` > 0 right, < 0 left."""
+        if abs(seconds) >= 0.01:
+            self._yaw_drag = None
+            self.inp.hold(["right" if seconds > 0 else "left"], abs(seconds))
+
+    def drag_point(self, fr: Frame | None = None) -> tuple[float, float]:
+        """Where a camera drag can start: open 3D view, off any prompt panel (Roblox
+        ignores a drag that starts on a panel or the chat window)."""
+        fr = fr or self.snap()
+        for pt in (L.DRAG_AT, (0.30, 0.62), (0.70, 0.30), (0.30, 0.80)):
+            if not self.inp.in_no_click(*pt) and not V.on_prompt_panel(fr, pt[0] * fr.W, pt[1] * fr.H):
+                return pt
+        return L.DRAG_AT
+
+    def yaw_drag(self, pts: int, fr: Frame | None = None):
+        """Turn the camera by a horizontal right-drag of ``pts`` points (> 0: right,
+        like the Right arrow). About 0.17 degrees a point; drags add up exactly, so
+        one turned back by the same amount returns to the same yaw."""
+        pts = int(round(pts))
+        if not pts:
+            return
+        self.inp.right_drag(pts, 0, at=self.drag_point(fr))
+        self.inp.move(self.inp.Wp * 0.5, self.inp.Hp * 0.85)
+        if self._yaw_drag is not None:
+            self._yaw_drag += pts
+
+    def fine_yaw(self, fr: Frame) -> Frame:
+        """At the lever: square the camera on the plate to well under a degree with
+        small drags (an arrow-key tap turns 2-4 degrees; the plate is close, so a
+        small error on screen is a large one in where 'forward' points)."""
+        g = float(self.sched.learned.get("yaw_pts_per_x") or 1800.0)
+        for _ in range(4):
+            x = self._plate_x(fr)
+            if x is None:
+                return fr
+            dx = x - 0.5
+            if abs(dx) <= L.YAW_FINE_TOL:
+                self._yaw_drag = 0
+                return fr
+            pts = int(round(max(-150.0, min(150.0, dx * g * self.sched.learned.get("cam_dir", 1)))))
+            if pts == 0:
+                pts = 1 if dx > 0 else -1
+            self._yaw_drag = None
+            self.yaw_drag(pts, fr)
+            self.sleep(0.25)
+            fr = self.snap()
+            x2 = self._plate_x(fr)
+            if x2 is not None and (x - x2) * dx > 0 and abs(x - x2) > 0.002:
+                g_now = abs(pts) / abs(x - x2)          # learn the drag's strength
+                g = 0.5 * g + 0.5 * g_now if self.sched.learned.get("yaw_pts_per_x") else g_now
+                self.sched.learned["yaw_pts_per_x"] = round(max(300.0, min(8000.0, g)), 1)
+            elif x2 is not None and (x2 - x) * dx > 0.003:
+                log.warning("camera: a drag turned the other way than expected; squaring with keys")
+                return self.center_on(self._plate_x, what="plate", max_steps=12, sweep=True)[0]
+        x = self._plate_x(fr)
+        self._yaw_drag = 0 if x is not None and abs(x - 0.5) <= 2 * L.YAW_FINE_TOL else None
+        return fr
+
+    def to_hub(self, machine: str) -> bool:
+        """From the lever, camera squared, to the hub beside the sandwich that faces
+        this machine's row (the first, sideways step ends against the lever spot's
+        wall; the camera is squared to under a degree, so the walk is repeatable).
+        False (and no walk) when the camera could not be squared precisely."""
+        self.home()
+        if not self.yaw_precise():
+            return False
+        for keys, sec in L.HUB_ROUTE[machine]:
+            self.inp.hold(list(keys), sec)
+        self.last_input_time = time.time()
+        self._home_post = None
         return True
 
+    def row_view(self, machine: str) -> Frame:
+        """At the hub: the view of the row (turned as the layout says)."""
+        self.yaw_drag(L.HUB_VIEW_DRAG.get(machine, 0))
+        self.sleep(0.3)
+        return self.guard()
+
+    def read_row(self, machine: str, fr: Frame) -> dict[int, V.MSign]:
+        exp = self.row_expected(machine)
+        if exp is None:
+            return {}
+        # only this row's screens: from the toaster hub pan 1's screen peeks out by
+        # the sandwich (no toaster body above it). Not used the other way round: a
+        # pan's grey monitor bezel can look like a toaster body, and the pan view
+        # shows no toaster anyway
+        signs = V.machine_signs(fr, L.ROW_ROI, min_h=L.ROW_MIN_H)
+        if machine == "toaster":
+            signs = [q for q in signs if V.is_toaster_screen(fr, q)]
+        # squared precisely, the view is never off by more than ~0.03: a larger
+        # shift could match the row one machine over
+        return V.assign_row(signs, exp, fr.W, max_shift=0.04, heights=L.ROW_HEIGHTS.get(machine), height=fr.H)
+
+    def yaw_precise(self) -> bool:
+        """Is the camera squared to under a degree (routes and row views rely on it)?"""
+        return self._yaw_drag == 0
+
+    def scan_row(self, machine: str) -> dict[int, V.MSign] | None:
+        """Walk to the row's hub and read every machine's screen in one view.
+        Machines not read keep what was known. None: the row is not mapped."""
+        if self.row_expected(machine) is None:
+            return None
+        if not self.to_hub(machine):
+            log.info("%s row: camera not squared precisely (plate hidden?); read later", machine)
+            self.rescan.add(machine)
+            return None
+        fr = self.row_view(machine)
+        got = self.read_row(machine, fr)
+        self.save_debug(fr, f"row_{machine}", stamp=False)
+        self.apply_row(machine, got, fr.ts)
+        self.rescan.discard(machine)
+        self.scanned_at[machine] = time.time()
+        log.info("%s row: %s | %s", machine, " ".join(
+            f"{k + 1}:{_sign_txt(got[k])}" if k in got else f"{k + 1}:-" for k in range(self.sched.n)),
+            self.sched.summary())
+        return got
+
+    def apply_row(self, machine: str, got: dict[int, V.MSign], ts: float):
+        now = time.time()
+        food = FOOD_BY_MACHINE[machine]
+        for k, sg in got.items():
+            old = self.sched.slots[machine][k]
+            if sg.kind == "timer":
+                if sg.seconds <= food.cook_s + 5:
+                    self.sched.set_machine(machine, k, ts + sg.seconds, save=False)
+                    self.pending[machine].discard(k)
+            elif sg.kind == "free":
+                if old is None or old > now:
+                    self.sched.set_machine(machine, k, now - self.sched.margin, save=False)
+                self.pending[machine].discard(k)
+            else:
+                # loaded but never started: busy for now (started first thing),
+                # never a target for more food
+                self.pending[machine].add(k)
+                self.sched.set_machine(machine, k, now + food.cook_s, save=False)
+        self.sched.save()
+
+    def _routes(self, machine: str) -> dict:
+        return self.sched.learned.setdefault("routes", {}).setdefault(machine, {})
+
+    def go_to_machine(self, machine: str, k: int, *, learn_ok: bool = True) -> tuple[Frame, V.Prompt | None]:
+        """Hub -> face machine k -> walk up to it. A known route is replayed (turn,
+        walk); otherwise the machine's screen is centred and the walk lasts until a
+        prompt shows (the route is then saved). Returns the frame on arrival and the
+        prompt there (None: nothing showed)."""
+        routes = self._routes(machine)
+        r = routes.get(str(k))
+        if not self.to_hub(machine):
+            return self.snap(), None             # not squared: the caller finds a machine by sight
+        if r and r.get("walk") and "turn_pts" in r:
+            self.yaw_drag(r["turn_pts"])
+            self.inp.hold(["w"], r["walk"])
+            self.last_input_time = time.time()
+            self.sleep(0.15)
+            fr = self.guard()
+            return fr, V.find_prompt(fr)
+        if not learn_ok or self.sched.learned.get("route_fails", {}).get(f"{machine}{k}", 0) >= 2:
+            return self.snap(), None             # no straight way there: found by sight instead
+        if V.holding_food(self.snap()):
+            # held food floats over the character's head and hides the middle of the
+            # view, where the machine would be centred: routes are learned empty-handed
+            return self.snap(), None
+        turned = self._face_row_machine(machine, k)
+        if turned is None:
+            return self.snap(), None
+        walked, fr, p = self._walk_until_prompt(L.WALK_MAX_S)
+        if p is not None and (p.action == "Insert" or _is_finish(p)) and abs(p.x / fr.W - 0.5) < 0.25:
+            # Insert, or a running machine's 'Finish Food': either way the machine
+            # straight ahead is reached
+            routes[str(k)] = {"turn_pts": int(turned), "walk": round(walked, 3)}
+            self.sched.save()
+            log.info("learned the route to %s %d: turn %+d pt, walk %.2fs", machine, k + 1, turned, walked)
+        return fr, p
+
+    def _face_row_machine(self, machine: str, k: int) -> int | None:
+        """At the hub: turn (mouse drags) until machine k's screen is in the middle
+        of the view. Returns the total turn in drag points from the squared camera,
+        or None if the screen was lost."""
+        fr = self.row_view(machine)
+        total = L.HUB_VIEW_DRAG.get(machine, 0)
+        sg = self.read_row(machine, fr).get(k)
+        if sg is None:
+            log.info("%s %d: its screen is not in the hub view", machine, k + 1)
+            return None
+        learned = self.sched.learned.get("turn_pts_per_x")
+        g = float(learned or L.TURN_PTS_PER_X)
+        cam_dir = self.sched.learned.get("cam_dir", 1)
+        x = sg.x / fr.W
+        for i in range(6):
+            if abs(x - 0.5) <= L.CENTER_TOL:
+                return total
+            # until the drag strength is known, aim short: an overshoot could put a
+            # neighbour's screen where this one was expected
+            frac = 1.0 if learned else 0.7
+            pts = int(round(max(-900.0, min(900.0, (x - 0.5) * g * frac * cam_dir))))
+            if pts == 0:
+                return total
+            self.yaw_drag(pts, fr)
+            total += pts
+            self.sleep(0.25)
+            fr = self.snap()
+            signs = V.machine_signs(fr, L.ROW_ROI, min_h=L.ROW_MIN_H)
+            x_pred = x - pts / g * cam_dir
+            near = [q for q in signs if abs(q.x / fr.W - x_pred) <= 0.12]
+            if not near:
+                log.info("%s %d: lost its screen while turning", machine, k + 1)
+                return None
+            x2 = min(near, key=lambda q: abs(q.x / fr.W - x_pred)).x / fr.W
+            if abs(x - x2) > 0.01 and (x - x2) * (x - 0.5) > 0:
+                g = 0.5 * g + 0.5 * abs(pts) / abs(x - x2)   # learn how far a point turns
+                self.sched.learned["turn_pts_per_x"] = round(max(300.0, min(8000.0, g)), 1)
+                learned = g
+            x = x2
+        return total if abs(x - 0.5) <= 2 * L.CENTER_TOL else None
+
+    def _walk_until_prompt(self, max_s: float) -> tuple[float, Frame, V.Prompt | None]:
+        """Hold W until a prompt's E icon shows, then a moment longer (well inside its
+        range). Returns (seconds walked, frame, prompt or None)."""
+        t0 = time.time()
+        seen = False
+        fr = None
+        with self.inp.keys_down(["w"]):
+            while time.time() - t0 < max_s:
+                self.ctl.check()
+                fr = self.snap()
+                if not fr.roblox:
+                    raise NotFocused("Roblox left the front while walking")
+                k = V.find_e_key(fr)
+                if k is None or abs(k[1] / fr.W - 0.5) > 0.3:
+                    continue
+                p = V.find_prompt(fr)
+                if p is None or not (p.action == "Insert" or _is_finish(p)):
+                    continue            # another prompt (the plate's 'Sandwich Info'): keep going
+                if p.action == "Insert" and not V.glow_at(fr, self.cfg, p.x, p.y):
+                    continue            # an empty machine of another kind: not the one
+                if not self.ahead_is_nearest(fr):
+                    continue            # a neighbour nearer the path: keep walking to the one ahead
+                seen = True
+                end = time.time() + L.WALK_EXTRA_S
+                while time.time() < end:
+                    self.ctl.check()
+                    time.sleep(0.01)
+                break
+        walked = time.time() - t0
+        self.last_input_time = time.time()
+        self.sleep(0.15)
+        fr = self.guard()
+        return walked, fr, (V.find_prompt(fr) if seen else None)
+
+    @staticmethod
+    def ahead_is_nearest(fr: Frame) -> bool:
+        """Is the nearest machine (the biggest screen in view, whose prompt shows) the
+        one straight ahead? Walking at a machine can pass close to its neighbour, whose
+        prompt then shows first (measured live: the walk to pan 3 stopped at pan 4)."""
+        signs = V.machine_signs(fr, (0.0, 0.11, 0.885, 0.85), min_h=0.015)
+        if not signs:
+            return True                         # nothing readable: the prompt decides
+        big = max(signs, key=lambda q: q.h)
+        return abs(big.x / fr.W - 0.5) <= 0.2
+
+    def read_machine_here(self, fr: Frame, food: Food) -> V.MSign | None:
+        """The screen of the machine straight ahead (largest one near the middle)."""
+        signs = [q for q in V.machine_signs(fr, (0.2, 0.11, 0.8, 0.75), min_h=0.015)]
+        return max(signs, key=lambda q: q.h) if signs else None
+
+    def deliver_row(self, food: Food) -> float:
+        """Carry the held food to a known-free machine of its row along its route,
+        insert and start it. Machines found running on the way are recorded and the
+        next free one is tried. Raises NoFreeMachine when none is left."""
+        m = food.machine
+        self.home()
+        if not self.yaw_precise():
+            # the camera could not be squared (held food hides the plate after a
+            # restart): find a free machine by sight, read the row once delivered
+            free = self.sched.free_machines(m)
+            k = free[0] if free else 0
+            return self._route_failed(food, k, "camera not squared precisely", forget=False)
+        tried: set[int] = set()
+        for _ in range(self.sched.n):
+            free = [k for k in self.sched.free_machines(m) if k not in tried and k not in self.pending[m]]
+            if not free:
+                if self.sched.unknown_machines(m) and m not in self.scanned_now():
+                    self.scan_row(m)              # read the row instead of guessing
+                    continue
+                raise NoFreeMachine(m)
+            k = free[0]
+            tried.add(k)
+            try:
+                return self.deliver_to(food, k)
+            except MachineBusy:
+                continue
+        raise NoFreeMachine(m)
+
+    def scanned_now(self) -> set[str]:
+        """Rows read within the last minute."""
+        now = time.time()
+        return {m for m, t in self.scanned_at.items() if now - t < 60}
+
+    def deliver_to(self, food: Food, k: int) -> float:
+        """Machine k of the held food's row: walk there, insert, start. Returns
+        ready_at. MachineBusy if it is running; falls back to finding a free
+        machine by sight when the route does not end at its Insert prompt."""
+        m = food.machine
+        fr, p = self.go_to_machine(m, k)
+        if p is not None and _is_finish(p):
+            # running after all: read its timer (right ahead, close up) and move on
+            sg = self.read_machine_here(fr, food)
+            ready = fr.ts + sg.seconds if sg is not None and sg.kind == "timer" else None
+            self.sched.set_machine(m, k, ready if ready is not None else time.time() + 600)
+            log.info("%s %d is running (%s); trying another", m, k + 1, _sign_txt(sg) if sg else "timer unread")
+            raise MachineBusy(m)
+        why = None
+        if not (p and p.action == "Insert"):
+            why = f"no Insert prompt there ({p})"
+        elif not V.glow_at(fr, self.cfg, p.x, p.y):
+            why = "the machine there does not take this food (no glow)"
+        elif not self.ahead_is_nearest(fr):
+            why = "the route ends nearer a neighbour"
+        elif not self.press_e("Insert", frame=None):
+            why = "the Insert prompt changed"
+        else:
+            self.sleep(0.6)
+            fr = self.snap()
+            if V.holding_food(fr):
+                why = "Insert did not take the food"
+        if why is not None:
+            return self._route_failed(food, k, why)
+        r = self._routes(m).get(str(k))
+        if r is not None and r.get("fail"):
+            r["fail"] = 0
+        # the machine that took it now says CLICK ...: straight ahead if it was k
+        sign = self._find_sign(fr, food.start_sign)
+        if sign is not None and abs(sign.cx / fr.W - 0.5) > 0.25:
+            log.info("%s %d: the loaded machine is off to the side (x=%.2f): a neighbour took it; "
+                     "its route is dropped and the row gets read again", m, k + 1, sign.cx / fr.W)
+            self.rescan.add(m)
+            self._routes(m).pop(str(k), None)
+            fails = self.sched.learned.setdefault("route_fails", {})
+            fails[f"{m}{k}"] = fails.get(f"{m}{k}", 0) + 1
+            self.sched.save()
+        ready_at = self.activate(food)
+        self.sched.set_machine(m, k, ready_at)
+        self.pending[m].discard(k)
+        self.sched.count("delivered", food=food.key)
+        log.info("started %s in %s %d -> ready in %d min | %s", food.name, m, k + 1,
+                 int((ready_at - time.time()) / 60), self.sched.summary())
+        return ready_at
+
+    def _route_failed(self, food: Food, k: int, why: str, forget: bool = True) -> float:
+        """The way to machine k did not end at it: forget the route (a wrong one is
+        never replayed twice), deliver by sight from here, and read the row again
+        later (which machine got the food is then not certain)."""
+        m = food.machine
+        if forget:
+            self._routes(m).pop(str(k), None)
+            fails = self.sched.learned.setdefault("route_fails", {})
+            fails[f"{m}{k}"] = fails.get(f"{m}{k}", 0) + 1
+            self.sched.save()
+        log.info("%s %d: %s; finding a free one by sight", m, k + 1, why)
+        self.rescan.add(m)
+        ready_at = self._deliver_by_sight(food)
+        self.sched.set_machine(m, k, ready_at)
+        self.sched.count("delivered", food=food.key)
+        log.info("started %s -> ready in %d min | %s", food.name, int((ready_at - time.time()) / 60),
+                 self.sched.summary())
+        return ready_at
+
+    def learn_a_route(self, now: float | None = None) -> bool:
+        """Empty-handed and idle: learn the route to one running machine of a mapped row
+        that has none yet. Its 'Finish Food' prompt (never pressed) shows at the same
+        distance as 'Insert' does when it is empty. True if one was tried."""
+        now = now or time.time()
+        fails = self.sched.learned.get("route_fails", {})
+        for m in ("toaster", "pan"):
+            if self.row_expected(m) is None:
+                continue
+            routes = self._routes(m)
+            for k, r in enumerate(self.sched.slots[m]):
+                if str(k) in routes or fails.get(f"{m}{k}", 0) >= 2 or k in self.pending[m]:
+                    continue
+                if r is None or r - now < 120:
+                    continue                    # free (no prompt without food) or about to be
+                log.info("idle: learning the route to %s %d (running, %d min left)", m, k + 1, (r - now) // 60)
+                fr, p = self.go_to_machine(m, k)
+                if str(k) not in routes:
+                    fails[f"{m}{k}"] = fails.get(f"{m}{k}", 0) + 1
+                    self.sched.learned["route_fails"] = fails
+                    self.sched.save()
+                    log.info("idle: no route to %s %d (%s)", m, k + 1, p)
+                return True
+        return False
+
+    def start_pending_row(self, machine: str) -> None:
+        """Start every machine of the row that is loaded but was never started."""
+        food = FOOD_BY_MACHINE[machine]
+        for k in sorted(self.pending[machine]):
+            tries = self._pending_tries.get((machine, k), 0)
+            if tries >= 3:
+                # keep it out of the way (counted busy) and say so once
+                self.pending[machine].discard(k)
+                notify(f"The {machine} {k + 1} is loaded but the bot could not start it: please click its "
+                       f"{food.start_sign.split()[-1].lower()}.")
+                continue
+            self._pending_tries[(machine, k)] = tries + 1
+            r = self._routes(machine).get(str(k))
+            log.warning("%s %d is loaded but was never started; starting it", machine, k + 1)
+            if r and r.get("walk"):
+                self.go_to_machine(machine, k)
+            else:
+                # no route yet (a loaded machine shows no prompt to stop at): face
+                # it from the hub and let the sight-based approach walk up to it
+                if not self.to_hub(machine) or self._face_row_machine(machine, k) is None:
+                    continue
+                ready_at = self.finish_pending(self.snap(), floor=food.floor, record=False)
+                if ready_at is not None:
+                    self.sched.set_machine(machine, k, ready_at)
+                    self.pending[machine].discard(k)
+                continue
+            try:
+                ready_at = self.activate(food)
+            except NeedRecovery as e:
+                log.warning("could not start %s %d: %s", machine, k + 1, e)
+                continue
+            self.sched.set_machine(machine, k, ready_at)
+            self.pending[machine].discard(k)
+            self._pending_tries.pop((machine, k), None)
+            log.info("started pending %s %d -> ready in %d min", machine, k + 1,
+                     int((ready_at - time.time()) / 60))
+
     # ----------------------------------------------------------- scanning
+    def scan(self, machine: str) -> None:
+        """Read the timers of one machine type: its row from the hub when the row is
+        mapped, else the older views from the lever (ground) or the turn round
+        upstairs (boards)."""
+        if self.row_expected(machine) is not None:
+            self.scan_row(machine)
+        elif machine == "board":
+            self.scan_top()
+        else:
+            self.scan_ground()
+
     def scan_ground(self) -> None:
+        """Toasters and pans: each mapped row is read from its hub; the others from
+        the lever's view (below)."""
+        mapped = [m for m in ("toaster", "pan") if self.row_expected(m) is not None]
+        for m in mapped:
+            self.scan_row(m)
+        if len(mapped) < 2:
+            self._scan_ground_from_lever(skip=set(mapped))
+
+    def _scan_ground_from_lever(self, skip: set[str] = frozenset()) -> None:
         """Read toaster + pan timers from the Home view. Straight on, the sandwich
         tower hides one toaster's sign and the flag one pan's, and the paid buttons
         cover the last pan: look a little to each side too and merge the views."""
@@ -1024,6 +1656,8 @@ class Game:
                                      c0.x if c0 else fr.W * 0.5, fr.W)
         now = time.time()
         for machine in ("toaster", "pan"):
+            if machine in skip:
+                continue
             ready = _distinct(reads[machine], self.sched.n, now)
             self.sched.observe(machine, [int(r - now) for r in ready if r > now], frees[machine], complete=True)
         self.scanned_at["ground"] = time.time()
@@ -1063,10 +1697,19 @@ class Game:
     # ------------------------------------------------------------- recovery
     def wait_in_game(self, timeout: float) -> bool:
         end = time.time() + timeout
+        refocused = 0.0
         while time.time() < end:
             self.ctl.check()
             fr = self.snap()
-            if V.purchase_window(fr):
+            if not fr.roblox:
+                # Roblox still opening (or another app in front): nothing on this
+                # screen is Roblox's -- bring it forward now and then, never act on it
+                if time.time() - refocused > 10 and roblox.is_running():
+                    roblox.focus(wait_visible=3)
+                    refocused = time.time()
+                time.sleep(2)
+                continue
+            if V.hud_present(fr) and not V.in_game(fr) and V.purchase_window(fr):
                 self.guard(fr)
             if V.in_game(fr):
                 return True
@@ -1077,11 +1720,14 @@ class Game:
         """Get back to a known state: in game, at the lever."""
         log.warning("recovering: %s", why)
         fr = self.snap()
-        pw = V.purchase_window(fr)
+        if not fr.roblox and roblox.is_running():
+            roblox.focus()
+            fr = self.snap()
+        pw = V.purchase_window(fr) if self.is_roblox(fr) and not V.in_game(fr) else None
         if pw:
             self.close_purchase(fr, pw)
             fr = self.snap()
-        dc = V.disconnected(fr)
+        dc = V.disconnected(fr) if fr.roblox else None
         if dc and dc.reconnect is not None:
             log.warning("disconnected (%s) -> Reconnect", dc.text)
             self.ensure_focus()

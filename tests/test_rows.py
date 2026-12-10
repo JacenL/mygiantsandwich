@@ -1,0 +1,229 @@
+"""Machine rows: reading screens, matching them to machines, per-machine timers,
+the standard-view check, and the capture gates (nothing done on non-Roblox frames)."""
+import numpy as np
+import pytest
+
+from sandwich_bot import layout as L
+from sandwich_bot import vision as V
+from sandwich_bot.capture import Frame
+from sandwich_bot.scheduler import Scheduler
+
+
+@pytest.mark.parametrize("text,want", [
+    ("INSERT FOOD", ("free", None, None)), ("INSERU", ("free", None, None)), ("RT FOOD", ("free", None, None)),
+    ("HINSERT FOOD", ("free", None, None)), ("PLACE FOOD", ("free", None, None)), ("INSER]", ("free", None, None)),
+    ("43:48", ("timer", 2628, None)), ("1:20:53", ("timer", 4853, None)),
+    ("11733", ("timer", 4653, None)), ("1:2717", ("timer", 5237, None)), ("5713", ("timer", 3433, None)),
+    ("CLICK LEVER", ("pending", None, "strudel")), ("CLCKLEVER", ("pending", None, "strudel")),
+    ("K LEVER", ("pending", None, "strudel")), ("CLICK KNOB", ("pending", None, "raspberry")),
+    ("CLICK KNIFE", ("pending", None, "kiwi")),
+])
+def test_classify_sign(text, want):
+    assert V.classify_sign(text) == want
+
+
+@pytest.mark.parametrize("text", ["Max Floors (2)", "$614.77B/s", "Collect", ":To", "Player's Sandwich", ""])
+def test_not_a_machine_screen(text):
+    assert V.classify_sign(text) is None
+
+
+def _signs(xs, width=1000.0):
+    return [V.MSign(x * width, 300, 30, "free", None, None, "INSERT FOOD") for x in xs]
+
+
+EXP = [0.077, 0.242, 0.357, 0.455, 0.548]
+
+
+def test_assign_row_exact_and_a_pan_beyond_the_row():
+    got = V.assign_row(_signs([0.08, 0.24, 0.36, 0.45, 0.55, 0.626]), EXP, 1000.0)
+    assert sorted(got) == [0, 1, 2, 3, 4]
+    assert abs(got[4].x - 550) < 1                      # the pan at 0.626 is not taken for machine 5
+
+
+def test_assign_row_shifted_view_and_a_missing_screen():
+    # camera ~2 degrees off: everything 0.03 further right, machine 1's screen unread
+    got = V.assign_row(_signs([0.272, 0.387, 0.485, 0.578, 0.656]), EXP, 1000.0)
+    assert sorted(got) == [1, 2, 3, 4]
+    assert abs(got[1].x - 272) < 1 and abs(got[4].x - 578) < 1
+
+
+def test_assign_row_never_doubles_up():
+    got = V.assign_row(_signs([0.24, 0.245, 0.36]), EXP, 1000.0)
+    assert sorted(got) == [1, 2]
+
+
+def test_hub_view_reads_the_whole_toaster_row(frame):
+    fr = frame("hub_left_row")
+    got = V.assign_row(V.machine_signs(fr, L.ROW_ROI, min_h=L.ROW_MIN_H), L.ROW_EXPECTED["toaster"], fr.W)
+    kinds = {k: (s.kind, s.seconds, s.food) for k, s in got.items()}
+    assert kinds == {0: ("pending", None, "strudel"), 1: ("timer", 2628, None), 2: ("free", None, None),
+                     3: ("timer", 2960, None), 4: ("free", None, None)}
+
+
+def test_prompt_text_is_not_a_machine_screen(frame):
+    # 'Pull Lever' (white prompt text) must never count as a loaded toaster ('CLICK LEVER')
+    fr = frame("after_home_1")
+    assert not [s for s in V.machine_signs(fr, (0.0, 0.11, 0.885, 0.9)) if "pull" in s.text.lower()]
+
+
+# -------------------------------------------------------------- per machine
+def test_per_machine_states(tmp_path):
+    s = Scheduler(str(tmp_path / "s.json"))
+    now = 1000.0
+    s.set_machine("toaster", 0, now + 600)
+    s.set_machine("toaster", 2, now - 50)                 # free for a while
+    s.set_machine("toaster", 4, now - 10)                 # just freed
+    assert s.free_machines("toaster", now) == [2, 4]      # the longest-free first
+    assert s.unknown_machines("toaster") == [1, 3]
+    assert s.next_machine("toaster", now) == (2, now)
+    s.set_machine("toaster", 2, now + 300)
+    s.set_machine("toaster", 4, now + 200)
+    assert s.next_machine("toaster", now) == (4, now + 200 + s.margin)
+    assert Scheduler(str(tmp_path / "s.json")).slots["toaster"][0] == now + 600   # saved
+
+
+# --------------------------------------------------------------- the view
+def test_standard_view_passes(frame):
+    from sandwich_bot.game import Game
+    assert Game.view_off(frame("home_view_standard")) is None
+    assert Game.view_off(frame("after_home_1")) is None
+
+
+def test_zoomed_out_tilted_view_is_noticed(frame):
+    from sandwich_bot.game import Game
+    why = Game.view_off(frame("home_view_zoomed_out"))      # the public-server session's view
+    assert why is not None and "tilted" in why
+
+
+# ------------------------------------------------------------ capture gates
+def test_hud_present_only_on_roblox_frames(frame):
+    assert V.hud_present(frame("robux_window"))           # a dialog dims, never hides, the top bar
+    assert V.hud_present(frame("after_home_1"))
+    for val in (0, 128, 255):
+        assert not V.hud_present(Frame(np.full((1964, 3024, 3), val, np.uint8)))
+
+
+def test_right_drag_refuses_to_start_on_paid_buttons():
+    from sandwich_bot.inputs import Controller, Inputs
+    inp = Inputs(Controller(), (1512.0, 982.0), [[0.885, 0.15, 1.0, 0.75]], dry=True)
+    with pytest.raises(ValueError):
+        inp.right_drag(0, 50, at=(0.95, 0.5))
+    inp.right_drag(0, 57, at=(0.70, 0.62))
+    dy = sum(e[2] for e in inp.posted if e[0] == "rdrag")
+    assert dy == 57                                        # whole-point steps add up exactly
+
+
+# ---------------------------------------------------------- delivery choice
+def _game(tmp_path):
+    from sandwich_bot import config
+    from sandwich_bot.game import Game
+    from sandwich_bot.inputs import Controller, Inputs
+    cfg = config.load()
+    gm = Game(cfg, Inputs(Controller(), (1512.0, 982.0), cfg["screen"]["no_click"], dry=True),
+              Controller(), Scheduler(str(tmp_path / "s.json")), {})
+    gm.home = lambda *a, **k: None          # at the lever, camera squared precisely
+    gm._yaw_drag = 0
+    return gm
+
+
+def test_deliver_row_skips_a_machine_found_running(tmp_path):
+    from sandwich_bot.config import FOODS
+    from sandwich_bot.game import MachineBusy
+    gm = _game(tmp_path)
+    now = __import__("time").time()
+    for k in range(5):
+        gm.sched.set_machine("toaster", k, now + 3000)
+    gm.sched.set_machine("toaster", 1, now - 100)          # free (so it thinks)
+    gm.sched.set_machine("toaster", 3, now - 50)           # free
+    tried = []
+
+    def deliver_to(food, k):
+        tried.append(k)
+        if k == 1:
+            gm.sched.set_machine("toaster", 1, now + 900)  # its timer was read on arrival
+            raise MachineBusy("toaster")
+        return now + 5400
+    gm.deliver_to = deliver_to
+    assert gm.deliver_row(FOODS["strudel"]) == now + 5400
+    assert tried == [1, 3]                                  # the longest-free first, then the next
+
+
+def test_deliver_row_reads_the_row_before_giving_up(tmp_path):
+    import pytest as _pytest
+    from sandwich_bot.config import FOODS
+    from sandwich_bot.game import NoFreeMachine
+    gm = _game(tmp_path)
+    now = __import__("time").time()
+    for k in range(4):
+        gm.sched.set_machine("pan", k, now + 3000)          # pan 5 never read
+    scans = []
+
+    def scan_row(m):
+        scans.append(m)
+        gm.scanned_at[m] = __import__("time").time()
+        gm.sched.set_machine("pan", 4, now + 2000)          # it was running too
+    gm.scan_row = scan_row
+    with _pytest.raises(NoFreeMachine):
+        gm.deliver_row(FOODS["raspberry"])
+    assert scans == ["pan"]                                 # looked once, then gave up
+
+
+@pytest.mark.parametrize("name,glows", [
+    ("rasp_insert_prompt", True), ("old_strudel_insert", True), ("strudel_insert_prompt", True),
+    ("rasp_at_toaster_insert", False),     # raspberry held at a toaster: 'Insert' shows, nothing glows
+])
+def test_insert_only_where_the_machine_glows(frame, name, glows):
+    from sandwich_bot import config
+    fr = frame(name)
+    p = V.find_prompt(fr)
+    assert p is not None and p.action == "Insert"
+    assert V.glow_at(fr, config.load(), p.x, p.y) is glows
+
+
+@pytest.mark.parametrize("name,want", [
+    ("hub_left_row", {0: "CLICK LEVER", 1: "43:48", 2: "INSERT FOOD", 3: "49:20", 4: "INSERT FOOD"}),
+    # the hub ~2 studs off (camera squared only roughly): toaster 1 cut off at the edge,
+    # pan 1 peeking out by the sandwich -- never matched one machine over
+    ("hub_left_row_shifted", {1: "INSERT FOOD", 2: "INSERT FOOD", 3: "4:21", 4: "INSERT FOOD"}),
+    ("hub_left_row_shifted2", {1: "INSERT FOOD", 2: "INSERT FOOD", 3: "INSERT FOOD", 4: "INSERT FOOD"}),
+])
+def test_read_row_never_slips_a_machine(frame, tmp_path, name, want):
+    gm = _game(tmp_path)
+    got = gm.read_row("toaster", frame(name))
+    assert {k: s.text for k, s in got.items()} == want
+
+
+def test_read_row_pans_ignore_toasters(frame, tmp_path):
+    gm = _game(tmp_path)
+    got = gm.read_row("pan", frame("hub_right_row"))
+    assert sorted(got) == [0, 1, 2, 3, 4] and all(s.kind == "free" for s in got.values())
+
+
+def test_toaster_and_pan_screens_told_apart(frame):
+    fr = frame("hub_left_row")
+    kinds = [(round(s.x / fr.W, 2), V.is_toaster_screen(fr, s)) for s in V.machine_signs(fr, L.ROW_ROI, L.ROW_MIN_H)]
+    assert kinds[:5] == [(x, True) for x, _ in kinds[:5]] and kinds[5][1] is False   # the 6th is pan 1
+
+
+def test_unsquared_camera_delivers_by_sight(tmp_path):
+    """Held food hides the plate after a restart: no route is walked with a camera
+    that may be degrees off; the food goes in by sight and the row is read later."""
+    from sandwich_bot.config import FOODS
+    gm = _game(tmp_path)
+    gm._yaw_drag = None
+    now = __import__("time").time()
+    for k in range(5):
+        gm.sched.set_machine("toaster", k, now - 10)
+    gm.deliver_to = lambda food, k: (_ for _ in ()).throw(AssertionError("no route without a squared camera"))
+    gm._deliver_by_sight = lambda food: now + 5400
+    assert gm.deliver_row(FOODS["strudel"]) == now + 5400
+    assert "toaster" in gm.rescan
+    assert gm.sched.learned.get("route_fails", {}) == {}     # not the route's fault
+
+
+def test_pan_row_with_running_pans(frame, tmp_path):
+    gm = _game(tmp_path)
+    got = gm.read_row("pan", frame("hub_right_row_busy"))
+    assert {k: s.text for k, s in got.items()} == {0: "INSERT FOOD", 1: "157:51", 2: "INSERT FOOD",
+                                                   3: "158:43", 4: "1:44:18"}
+    assert got[1].seconds == 1 * 3600 + 57 * 60 + 51          # '1:57:51' read without its first colon

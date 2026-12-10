@@ -56,13 +56,48 @@ class Prompt:
         return f"Prompt({self.obj + ' / ' if self.obj else ''}{self.raw!r} -> {self.action})"
 
 
-def find_prompt(frame: Frame) -> Prompt | None:
-    """The on-screen ProximityPrompt (E key + text), read at full resolution."""
-    g = _gray(frame.img)
-    # never look inside the top bar / right-side buttons for prompts
-    score, (ix, iy) = _match(g, _E_KEY, (0, int(0.10 * frame.H), int(0.885 * frame.W), int(0.92 * frame.H)))
+_E_KEY_HALF = cv2.resize(_E_KEY, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+
+
+def find_e_key(frame: Frame) -> tuple[float, int, int] | None:
+    """The prompt's E icon -> (score, x, y) px, or None. Found at half scale (~40 ms
+    instead of ~150-350 ms), then confirmed at full resolution in a small window:
+    the score that decides is still the full-resolution one."""
+    x0, y0, x1, y1 = 0, int(0.10 * frame.H), int(0.885 * frame.W), int(0.92 * frame.H)
+    half = cv2.resize(_gray(frame.img[y0:y1, x0:x1]), None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+    s_half, (hx, hy) = _match(half, _E_KEY_HALF)
+    if s_half < 0.65:
+        return None
+    cx, cy = x0 + hx * 2, y0 + hy * 2
+    r = 44
+    score, (ix, iy) = _match(_gray(frame.img), _E_KEY, (cx - r, cy - r, cx + r, cy + r))
     if score < E_KEY_MIN:
         return None
+    return score, ix, iy
+
+
+def prompt_rect(x: int, y: int) -> tuple[int, int, int, int]:
+    """Pixel box of the prompt panel whose E icon is at (x, y). Prompt panels can
+    be clicked in Roblox (a 'Finish Food' one opens a Robux purchase): never click here."""
+    return x - 45, y - 85, x + 480, y + 60
+
+
+def on_prompt_panel(frame: Frame, x: float, y: float) -> bool:
+    """Is pixel (x, y) on the prompt panel shown in this frame (if any)?"""
+    k = find_e_key(frame)
+    if k is None:
+        return False
+    x0, y0, x1, y1 = prompt_rect(k[1], k[2])
+    return x0 <= x <= x1 and y0 <= y <= y1
+
+
+def find_prompt(frame: Frame) -> Prompt | None:
+    """The on-screen ProximityPrompt (E key + text), read at full resolution."""
+    # never look inside the top bar / right-side buttons for prompts
+    k = find_e_key(frame)
+    if k is None:
+        return None
+    score, ix, iy = k
     # the prompt panel is ~450 px wide to the right of the key; text is white
     boxes = ocr(frame.img, (ix + 35, iy - 75, ix + 470, iy + 50))
     boxes = [b for b in boxes if b.x0 > ix + 20 and b.x0 < ix + 160 and _whiteish(frame.img, b)]
@@ -176,6 +211,16 @@ def home_visible(frame: Frame) -> bool:
     return sharp > 800
 
 
+def hud_present(frame: Frame) -> bool:
+    """Roblox's own top bar is on screen (the orange Home button, perhaps dimmed by a
+    dialog). False for anything else, e.g. the desktop while Roblox is still opening:
+    such a capture is never examined for dialogs, acted on, or saved."""
+    c = frame.crop((0.585, 0.050, 0.715, 0.098))
+    hsv = cv2.cvtColor(c, cv2.COLOR_BGR2HSV)
+    m = (hsv[..., 0] >= 5) & (hsv[..., 0] <= 22) & (hsv[..., 1] > 100) & (hsv[..., 2] > 60)
+    return float(m.mean()) > 0.3
+
+
 def in_game(frame: Frame) -> bool:
     """Home button + floor button clearly visible => in the game HUD, on our plot.
 
@@ -234,6 +279,19 @@ def green_blobs(frame: Frame, machine: str, cfg: dict) -> list[Blob]:
                   int(st[i, 0] + st[i, 2]), int(st[i, 1] + st[i, 3]))
              for i in range(1, n) if st[i, 4] >= min_area]
     return sorted(blobs, key=lambda b: -b.area)
+
+
+def glow_at(frame: Frame, cfg: dict, x: float, y: float) -> bool:
+    """Does an empty machine glow (any machine type's highlight) under the prompt
+    whose E icon is at (x, y)? Holding food, Roblox shows 'Insert' at EVERY empty
+    machine, but only those that take the held food glow (measured live: a
+    raspberry held at a toaster gets 'Insert' and no glow, and E does nothing)."""
+    for m in cfg["highlight_hsv"]:
+        for b in green_blobs(frame, m, cfg):
+            w, h = b.x1 - b.x0, b.y1 - b.y0
+            if b.x0 - 0.3 * w <= x <= b.x1 + 0.3 * w and b.y0 - 0.6 * h <= y <= b.y1 + 0.6 * h:
+                return True
+    return False
 
 
 @dataclass
@@ -460,6 +518,139 @@ def read_signs(frame: Frame, roi) -> list[Sign]:
         s = tm.parse_timer(t)
         if s is not None and 0 <= s <= 3 * 3600:
             out.append(Sign(b.cx, b.cy, s, t, b.h))
+    return out
+
+
+@dataclass
+class MSign:
+    """A machine's screen: a running timer, free ('INSERT FOOD' / 'PLACE FOOD'),
+    or loaded but never started ('CLICK LEVER/KNOB/KNIFE': ``pending``)."""
+    x: float               # centre, px
+    y: float
+    h: float               # text height, px
+    kind: str              # 'timer' | 'free' | 'pending'
+    seconds: int | None    # timers only
+    food: str | None       # pending only: the food inside
+    text: str
+
+    def __repr__(self) -> str:
+        what = {"timer": f"{self.seconds}s", "free": "FREE", "pending": f"CLICK({self.food})"}[self.kind]
+        return f"MSign({self.text!r} {what} @{self.x:.0f},{self.y:.0f} h{self.h:.0f})"
+
+
+def classify_sign(text: str) -> tuple[str, int | None, str | None] | None:
+    """A machine screen's text -> (kind, seconds, food) or None. Tolerates partial
+    reads ('INSERU', 'RT FOOD', 'CLCKLEVER', 'K LEVER') of signs seen at an angle."""
+    t = text.strip()
+    low = t.lower().replace(" ", "")
+    if not low:
+        return None
+    for word, food in CLICK_FOOD.items():
+        if word in low or (word == "lever" and "levr" in low):
+            return "pending", None, food
+    if ("insert" in low or "nsert" in low or low.startswith(("inse", "plac")) or "placefood" in low
+            or low.endswith(("tfood", "efood", "foood")) or low in ("insert", "food")):
+        return "free", None, None
+    s = tm.parse_timer(t)
+    if s is None:
+        s = _timer_missing_colons(t)
+    if s is not None and 0 <= s <= 3 * 3600:
+        return "timer", s, None
+    return None
+
+
+_LOOSE_HMS = re.compile(r"^([0-2])[:.;]?(\d{2})[:.;]?(\d{2})$")
+_LOOSE_MS = re.compile(r"^(\d{1,2})(\d{2})$")
+
+
+def _timer_missing_colons(text: str) -> int | None:
+    """A machine screen's timer read with a colon dropped: '11733' (1:17:33),
+    '1:2717' (1:27:17), '5713' (57:13). Only used on machine screens, whose
+    numbers are always timers."""
+    t = text.strip().strip(".-_'\"").replace(" ", "")
+    t = t.replace("O", "0").replace("o", "0").replace("l", "1").replace("I", "1")
+    m = _LOOSE_HMS.match(t)
+    if m:
+        h, mm, ss = map(int, m.groups())
+        return h * 3600 + mm * 60 + ss if mm < 60 and ss < 60 else None
+    m = _LOOSE_MS.match(t)
+    if m:
+        mm, ss = map(int, m.groups())
+        return mm * 60 + ss if ss < 60 else None
+    return None
+
+
+def machine_signs(frame: Frame, roi, min_h: float = 0.0) -> list[MSign]:
+    """Machine screens inside a normalised region, read at full resolution.
+    ``min_h``: ignore text shorter than this fraction of the screen height (the
+    far-away screens of other players' plots). White text (prompts such as
+    'Pull Lever') is not a machine screen: those are green."""
+    out = []
+    for b in frame.ocr(roi):
+        if b.h < min_h * frame.H:
+            continue
+        c = classify_sign(b.text)
+        if c is None or _whiteish(frame.img, b):
+            continue
+        out.append(MSign(b.cx, b.cy, b.h, c[0], c[1], c[2], b.text))
+    return sorted(out, key=lambda s: s.x)
+
+
+def toaster_body_above(frame: Frame, s: MSign) -> float:
+    """How much of the area just above a machine screen is a toaster's grey body
+    (0..1). A toaster's screen sits on its body; a pan's stands on its own with
+    the room or the sandwich behind it (measured: toasters 0.43-0.60, pans 0.10-0.26)."""
+    h = s.h
+    w = max(3.2 * h, 60.0)
+    x0, x1 = int(max(0, s.x - 0.5 * w)), int(max(0, s.x + 0.5 * w))
+    y0, y1 = int(max(0, s.y - 3.0 * h)), int(max(0, s.y - 1.0 * h))
+    c = frame.img[y0:y1, x0:x1]
+    if c.size == 0:
+        return 0.0
+    hsv = cv2.cvtColor(c, cv2.COLOR_BGR2HSV)
+    return float(((hsv[..., 1] < 45) & (hsv[..., 2] > 110) & (hsv[..., 2] < 235)).mean())
+
+
+def is_toaster_screen(frame: Frame, s: MSign) -> bool:
+    return toaster_body_above(frame, s) >= 0.35
+
+
+def assign_row(signs: list[MSign], expected: list[float], width: float, tol: float = 0.045,
+               max_shift: float = 0.10, heights: list[float] | None = None,
+               height: float | None = None) -> dict[int, MSign]:
+    """Match the screens read in a hub view to the row's machines, whose screens
+    are expected at normalised x positions ``expected`` (left to right). The whole
+    view may be shifted a little (camera a degree or two off): the shift that
+    matches the most screens is used. Each machine gets at most one screen.
+
+    Screens are evenly spaced, so a view shifted by one machine can match as many
+    screens as the right one (e.g. when the end machine is cut off). ``heights``
+    (expected text heights, fraction of ``height`` px) settle it: the row's
+    nearest machine has by far the biggest screen."""
+    xs = [s.x / width for s in signs]
+    best_shift, best_score = 0.0, None
+    cands = {0.0} | {x - e for x in xs for e in expected if abs(x - e) <= max_shift}
+    for d in sorted(cands, key=abs):
+        pairs = _greedy(xs, expected, d, tol)
+        score = float(len(pairs))
+        if heights is not None and height and pairs:
+            # each screen read at a size unlike its machine's costs up to ~1 match
+            score -= sum(min(1.0, abs(np.log(max(signs[i].h, 1.0) / (heights[k] * height))) / 1.2)
+                         for k, i in pairs.items())
+        if best_score is None or score > best_score + 1e-9:
+            best_shift, best_score = d, score
+    return {k: signs[i] for k, i in _greedy(xs, expected, best_shift, tol).items()}
+
+
+def _greedy(xs: list[float], expected: list[float], shift: float, tol: float) -> dict[int, int]:
+    pairs = sorted((abs(x - shift - e), i, k) for i, x in enumerate(xs) for k, e in enumerate(expected)
+                   if abs(x - shift - e) <= tol)
+    used_i, used_k, out = set(), set(), {}
+    for _, i, k in pairs:
+        if i not in used_i and k not in used_k:
+            used_i.add(i)
+            used_k.add(k)
+            out[k] = i
     return out
 
 

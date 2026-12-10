@@ -93,6 +93,7 @@ DEFAULTS: dict = {
         "anti_afk_every_s": 480,
         "safety_check_every_s": 30,
         "unknown_recheck_s": 300,
+        "row_recheck_s": 1200,        # idle: read a machine row again after this long
     },
     # ----------------------------------------------------------------- servo
     "servo": {

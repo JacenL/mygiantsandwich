@@ -213,3 +213,48 @@ def test_press_e_quick_path_still_refuses_a_changed_prompt(g, frame):
     feed(g, frame, "finish_food_prompt")          # the screen changed: every fresh look shows it
     assert not g.press_e("Pull Lever", frame=frame("finish_food_prompt"))      # read properly, refused
     assert len(e_presses(g)) == 2 and g._lever_sig is None
+
+
+# ------------------------------------------------ captures of other apps
+def _not_roblox(fr):
+    fr.roblox = False                    # as Game.snap flags a capture with another app in front
+    return fr
+
+
+def test_purchase_text_in_another_app_is_never_acted_on(g, frame, tmp_path):
+    """While Roblox opens, the screen can show a browser or editor mentioning
+    'purchase' or 'Buy': no click, no saved screenshot, and the bot is told
+    Roblox is not in front."""
+    from sandwich_bot.inputs import NotFocused
+    g.debug_dir = str(tmp_path)
+    fr = _not_roblox(frame("robux_window"))
+    with pytest.raises(NotFocused):
+        g.guard(fr)
+    with pytest.raises(NotFocused):
+        g.close_purchase(fr, game_mod.V.purchase_window(fr))
+    assert _clicks(g) == [] and e_presses(g) == []
+    assert g.sched.stats.get("purchase_windows", 0) == 0
+    g.save_debug(fr, "anything")
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_only_roblox_frames_are_saved(g, frame, tmp_path):
+    import numpy as np
+    from sandwich_bot.capture import Frame
+    g.debug_dir = str(tmp_path)
+    g.save_debug(Frame(np.full((1964, 3024, 3), 200, np.uint8)), "desktop")   # no Roblox top bar
+    assert list(tmp_path.iterdir()) == []
+    g.save_debug(frame("after_home_1"), "home")
+    assert len(list(tmp_path.iterdir())) == 1
+
+
+def test_never_clicks_on_a_prompt_panel(g, frame):
+    """A part under a running machine's 'Finish Food' panel is not clicked: the
+    click would trigger the prompt (a Robux purchase)."""
+    feed(g, frame, "rasp_started_finish_food")
+    fr = frame("rasp_started_finish_food")            # 'Finish Food' with its E icon at (1937, 945)
+    assert g.click_world(fr, 2100, 930) is False
+    assert g.click_world(fr, 1900, 900) is False
+    assert _clicks(g) == []
+    assert g.click_world(fr, 700, 1300) is True       # well away from the panel
+    assert len(_clicks(g)) == 1

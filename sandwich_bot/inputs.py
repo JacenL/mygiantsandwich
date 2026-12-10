@@ -12,6 +12,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from contextlib import contextmanager
 
 import Quartz
 
@@ -159,6 +160,22 @@ class Inputs:
             for c in codes:
                 self._key(c, False)
 
+    @contextmanager
+    def keys_down(self, keys: list[str]):
+        """Hold keys while the caller looks at the screen (``with inp.keys_down(['w']):``).
+        They are always let go on leaving, also on pause/stop (the caller's
+        ``ctl.check()`` raises) or any error."""
+        self.ctl.check()
+        self._ensure_focus()
+        codes = [KEY[k] for k in keys]
+        try:
+            for c in codes:
+                self._key(c, True)
+            yield
+        finally:
+            for c in codes:
+                self._key(c, False)
+
     def _sleep(self, s: float):
         """Sleep in small slices so a pause/stop interrupts held keys quickly."""
         end = time.time() + s
@@ -201,21 +218,32 @@ class Inputs:
     def click_norm(self, nx: float, ny: float, **kw):
         self.click(nx * self.Wp, ny * self.Hp, **kw)
 
-    def right_drag(self, dx_pts: float, dy_pts: float = 0.0, steps: int = 12):
-        """Rotate the Roblox camera: hold right button and move by (dx, dy)."""
+    def right_drag(self, dx_pts: float, dy_pts: float = 0.0, steps: int = 12, at=(0.70, 0.62)):
+        """Turn the Roblox camera: hold the right button and move by (dx, dy) points
+        (dy > 0 tilts it to look further down). Starts at ``at`` (normalised): open
+        3D view -- over the chat window (top left) or a prompt panel Roblox ignores
+        the drag (measured live), and the right-side paid buttons are never touched."""
         self.ctl.check()
         self._ensure_focus()
-        cx, cy = self.Wp * 0.5, self.Hp * 0.45
+        if self.in_no_click(*at):
+            raise ValueError(f"refusing to start a drag inside a no-click area at {at}")
+        cx, cy = self.Wp * at[0], self.Hp * at[1]
+        steps = max(4, steps, int(max(abs(dx_pts), abs(dy_pts)) // 10))
         self.move(cx, cy)
+        self._sleep(0.03)
         down = Quartz.CGEventCreateMouseEvent(self._src, Quartz.kCGEventRightMouseDown, (cx, cy), Quartz.kCGMouseButtonRight)
         self._post(down, ("rdown", round(cx), round(cy)))
+        sent_x = sent_y = 0
         try:
-            for i in range(steps):
-                ddx, ddy = dx_pts / steps, dy_pts / steps
+            for i in range(1, steps + 1):
+                # whole-point deltas that add up to exactly (dx, dy)
+                tx, ty = round(dx_pts * i / steps), round(dy_pts * i / steps)
+                ddx, ddy = tx - sent_x, ty - sent_y
+                sent_x, sent_y = tx, ty
                 ev = Quartz.CGEventCreateMouseEvent(self._src, Quartz.kCGEventRightMouseDragged, (cx, cy), Quartz.kCGMouseButtonRight)
-                Quartz.CGEventSetIntegerValueField(ev, Quartz.kCGMouseEventDeltaX, int(round(ddx)))
-                Quartz.CGEventSetIntegerValueField(ev, Quartz.kCGMouseEventDeltaY, int(round(ddy)))
-                self._post(ev, ("rdrag", round(ddx), round(ddy)))
+                Quartz.CGEventSetIntegerValueField(ev, Quartz.kCGMouseEventDeltaX, int(ddx))
+                Quartz.CGEventSetIntegerValueField(ev, Quartz.kCGMouseEventDeltaY, int(ddy))
+                self._post(ev, ("rdrag", int(ddx), int(ddy)))
                 self._sleep(0.015)
         finally:
             up = Quartz.CGEventCreateMouseEvent(self._src, Quartz.kCGEventRightMouseUp, (cx, cy), Quartz.kCGMouseButtonRight)
@@ -287,7 +315,7 @@ class InputMonitor(threading.Thread):
             if self.auto_pause and not self.ctl.paused.is_set():
                 # ignore untagged events within 40 ms of our own posts (OS echoes)
                 if time.time() - self.inputs.last_post > 0.04:
-                    self.ctl.pause("you touched the keyboard/trackpad (type r + Return in the bot window to resume)")
+                    self.ctl.pause("you touched the keyboard/trackpad (resume: Control+Option+P or the Sandwich Bot window)")
         except Exception:  # never let the callback throw into the OS
             log.exception("input monitor callback error")
         return event

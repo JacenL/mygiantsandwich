@@ -10,12 +10,34 @@ It only reads the screen (screenshots, Apple's built-in OCR, colour detection) a
 
 How it works:
 
-- **Starting a machine:** after putting the food in, it turns the camera to face the machine's "CLICK …" sign and clicks the part that pulses green (lever, knob or knife).
+- **Standard camera:** at startup, after a pause and whenever the view looks different, it resets the camera:
+  - zoom all the way in with I (the game stops at a fixed distance);
+  - tilt with a mouse drag until the plate's Collect label is at its usual height;
+  - square the yaw on the plate to under a degree with small drags.
+  Every screen position the bot uses is measured in this view (`sandwich_bot/layout.py`).
+- **Each machine tracked:** toasters and pans are numbered 1–5 along their row.
+  - The bot reads a whole row in one look from a fixed spot beside the sandwich (left for toasters, right for pans) and keeps each machine's timer.
+  - It only looks again when something is uncertain, or every 20 minutes while idle.
+  - A machine that was loaded but never started ("CLICK …") is started first.
+- **Routes:** each machine's route is: the fixed spot, a turn, then a timed walk.
+  - Routes are learned while idle by walking to a running machine until its prompt shows. "Finish Food" is never pressed.
+  - Without a route (or if one fails), the bot finds a free machine by its green glow and re-reads the row afterwards.
+- **Starting a machine:** after putting the food in, it clicks the part that pulses green (lever, knob or knife), stepping back if it is too close to see it, and confirms the timer.
+- **Boards (upstairs):** still found by turning round and by their glow.
 - **All machines busy:** it rolls and buys the food whose machine frees up first, then puts it in as soon as that machine frees.
 - **Wrong food in hand:** if another machine frees up clearly sooner, or the food has nowhere to go, it trashes the food.
 - **Money:** it only walks to the Collect pad when the balance (bottom left) is below 1 Qa.
 
 ## Running it
+
+**Easiest: double-click `Sandwich Bot.command`.** A small *Sandwich Bot* window opens. Its Terminal window hides itself in the Dock and must stay open, because the bot uses Terminal's permissions.
+
+- **Start:** after a 3-second hands-off countdown, it switches to Roblox (fullscreen) and runs.
+- **Pause / Resume, Stop:** buttons in the window. Resume also counts down first.
+- **Start/stop hotkey:** default **⌃ Control + ⌥ Option + B**. Click *Change…* and press any combination with Control or Option (or an F-key). It works from anywhere, including inside Roblox.
+- **Machines and deliveries:** the window shows each machine's time left (`FREE`, or `?` when hidden from view), what is being held, and deliveries.
+
+From a terminal instead:
 
 ```zsh
 ./run.sh              # normal run (leave the Mac awake, unlocked, plugged in, Roblox fullscreen)
@@ -27,7 +49,7 @@ How it works:
 - **Hotkeys:** **⌃ Control + ⌥ Option + P** pauses or resumes; **⌃ Control + ⌥ Option + Q** quits. (fn + F8 doesn't work on this Mac.)
 - **Auto-pause:** touching the keyboard or trackpad pauses the bot immediately. Type `r` + Return in its window when you're done.
 - **Alerts and logs:** you get a Mac notification when the bot pauses, stops, or needs help. Everything is also written to `logs/bot.log`.
-- **One Terminal window (the runner):** `tools/runner.py`, opened once with `debug/runner.command`, runs the bot and live checks on request: it takes a one-line job file in `debug/jobs/` (`bot --no-rescue`, `check <name>`, `probe <script> [args]`, `stop`). Only these run. Typing `r` / `p` / `q` + Return in its window controls the bot.
+- **Job files (for live checks):** the window, or the plain `tools/runner.py`, also runs one-line job files dropped in `debug/jobs/` (`bot --no-rescue`, `check <name>`, `probe <script> [args]`, `stop`). Only these run, and no new Terminal window opens.
 - **Storage:** screenshots used to see the game stay in memory. Only the newest 40 debug images are kept in `debug/`.
 
 ## Safety rules (built in, covered by `tests/test_safety.py`)
@@ -38,6 +60,9 @@ How it works:
 - **Trash (the one exception):** only clicked on its own "Trash" label, only while holding food, and only to drop food that has no use.
 - **Purchase windows:** if one ever appears, the only thing the bot will click is its **X**, found by image matching and well away from "Buy". If the X can't be found or the window won't close, all input stops and you get a notification.
 - **Focus:** keys only go to Roblox. If another app is in front, nothing is sent.
+- **Other apps' screens:** a capture taken while another app (or a system alert) was in front is never read for dialogs, never clicked on and never saved.
+- **Prompt panels:** Roblox lets a click trigger a prompt, so the bot never clicks on a prompt panel (a running machine's "Finish Food" would open a purchase).
+- **Insert:** pressed only where the machine glows for the food in hand. Roblox shows "Insert" at every empty machine, even ones that cannot take that food.
 
 ## One-time setup (already done unless noted)
 

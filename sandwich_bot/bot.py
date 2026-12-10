@@ -112,8 +112,10 @@ class Bot:
                 return
             if now - self.last_safety >= self.T["safety_check_every_s"]:
                 self.last_safety = now
-                fr = snap()
-                if V.purchase_window(fr) or V.disconnected(fr) or not V.in_game(fr):
+                fr = self.game.snap()
+                if not fr.roblox:
+                    raise NotFocused("Roblox is not in front")
+                if not V.in_game(fr):           # a dialog dims the HUD; a disconnect hides it
                     raise NeedRecovery("state changed while idle")
             if now - self.game.last_input_time >= self.T["anti_afk_every_s"]:
                 self.game.anti_afk()
@@ -214,14 +216,12 @@ class Bot:
             food = FOODS[key]
             # trust 'free' only from a fresh look: an expired timer may have been a
             # misread, and a bought food with nowhere to go blocks every other trip
-            fresh = now - self.game.scanned_at.get(food.floor, 0) < (60 if food.floor == "ground" else 120)
+            last = max(self.game.scanned_at.get(food.floor, 0), self.game.scanned_at.get(food.machine, 0))
+            fresh = now - last < (60 if food.floor == "ground" else 120)
             if fresh and self.sched.free_count(food.machine, now) > 0:
                 out.add(key)
                 continue
-            if food.floor == "ground":
-                self.game.scan_ground()
-            else:
-                self.game.scan_top()
+            self.game.scan(food.machine)
             if self.sched.free_count(food.machine) > 0:
                 out.add(key)
             else:
@@ -233,14 +233,30 @@ class Bot:
     def step(self):
         if not self.started_up:
             self.game.ensure_focus()
-            fr = snap()
+            fr = self.game.snap()
             if not V.in_game(fr):
                 self.game.recover("startup: not in game")
+            self.game.normalize_camera("startup")
             if not self.args.skip_scan:
                 self.game.scan_ground()
                 self.game.scan_top()
             self.started_up = True
             log.info("startup complete: %s", self.sched.summary())
+        # a machine loaded but never started earns nothing: start it first. Rows are
+        # walked to with the camera squared on the plate, which held food hides:
+        # with food in hand that waits until it is delivered
+        if not self.holding:
+            for m in ("toaster", "pan"):
+                if self.game.pending[m]:
+                    self.game.start_pending_row(m)
+                    return
+            # a row whose machines may be mixed up (e.g. after a delivery found by sight)
+            for m in list(self.game.rescan):
+                self.game.scan(m)
+                if m in self.game.rescan:          # could not be read now: not again at once
+                    self.game.rescan.discard(m)
+                    self.game.scanned_at[m] = 0.0  # ...but soon (the idle recheck)
+                return
         now = time.time()
         if self.args.once and len(self.once_done) >= len(FOODS):
             raise Stopped("--once finished")
@@ -250,7 +266,7 @@ class Bot:
             food = FOODS[self.holding]
             if self.held_failures:
                 # its machine was not found free: read the real timers again
-                (self.game.scan_top if food.floor == "top" else self.game.scan_ground)()
+                self.game.scan(food.machine)
                 now = time.time()
             # after a failed look, only timers actually read count for the held food
             t = self.sched.next_ready(food.machine, now, known_only=self.held_failures > 0)
@@ -273,6 +289,8 @@ class Bot:
             if wake == float("inf"):
                 wake = now + 60                  # no timer read for it at all: look again soon
             if wake > now:
+                if wake - now > 120 and self._recheck_a_row(now):
+                    return                       # time to spare: a row was read again first
                 log.info("holding %s; next look for a free %s at %s (%s)", food.name, food.machine,
                          time.strftime("%H:%M:%S", time.localtime(wake)), self.sched.summary())
                 self.idle_until(wake)
@@ -290,12 +308,27 @@ class Bot:
                 raise Stopped("--once: nothing left to do")
             self.idle_until(now + 60)
             return
-        # every machine is busy: fetch the food whose machine frees first now, and
-        # keep it until then (the roll takes a while anyway)
+        # every machine is busy: with time to spare, learn a missing route first
+        # (empty-handed: walks to a running machine, never presses anything there)
         wake, food = nxt
+        if wake - now > 240 and self.game.learn_a_route(now):
+            return
+        # then fetch the food whose machine frees first now, and keep it until then
+        # (the roll takes a while anyway)
         log.info("all machines busy; a %s frees first, at %s: fetching %s now (%s)", food.machine,
                  time.strftime("%H:%M:%S", time.localtime(wake)), food.name, self.sched.summary())
         self.trip({food.key}, deliver=False)
+
+    def _recheck_a_row(self, now: float) -> bool:
+        """With time to spare, read a mapped row not read for a while: a timer
+        misread or a delivery that went to a neighbour shows up within minutes
+        instead of leaving a machine idle for an hour."""
+        g = self.game
+        for m in ("toaster", "pan"):
+            if g.row_expected(m) is not None and now - g.scanned_at.get(m, 0) > self.T["row_recheck_s"]:
+                g.scan_row(m)
+                return True
+        return False
 
     def _foods(self):
         """Foods still in play (all of them, or the ones not yet done with --once)."""
@@ -315,7 +348,7 @@ class Bot:
         caf = subprocess.Popen(["caffeinate", "-dimsu", "-w", str(os.getpid())])
         console.start(self.ctl)
         print("\nRunning. " + console.HELP + "\n(also: Control+Option+P pause/resume, Control+Option+Q quit)\n")
-        notify("Sandwich bot started. Touching the trackpad pauses it; type r + Return in its Terminal window to resume.", sound=False)
+        notify("Sandwich bot started. Touching the trackpad pauses it; resume with Control+Option+P or the Sandwich Bot window.", sound=False)
         if self.args.dry_run:
             try:
                 self.game.ensure_focus()
@@ -378,6 +411,9 @@ class Bot:
             return False
         roblox.focus()                      # back to Roblox's fullscreen space
         self.game.last_input_time = time.time()
+        # the user may have scrolled or dragged the camera meanwhile: the next Home
+        # checks the view and puts it back to the standard one
+        self.game.invalidate_home()
         return True
 
     def _safe_recover(self, why: str):
@@ -395,7 +431,7 @@ class Bot:
         self.inp.release_all()
         try:
             if self.failures >= 3 and self.rescue.available:
-                fr = snap()
+                fr = self.game.snap()
                 self.game.save_debug(fr, "rescue")
                 res = self.rescue.ask(fr.img, f"{why}; failures in a row: {self.failures}; "
                                               f"holding: {self.holding}; machines: {self.sched.summary()}")
@@ -429,8 +465,8 @@ class Bot:
         elif action in step:
             self.inp.hold([step[action]], 0.3)
         elif action == "close_purchase_window":
-            fr = snap()
-            pw = V.purchase_window(fr)
+            fr = self.game.snap()
+            pw = V.purchase_window(fr) if g.is_roblox(fr) and not V.in_game(fr) else None
             if pw:
                 g.close_purchase(fr, pw)
         elif action == "click_reconnect":
