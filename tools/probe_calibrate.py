@@ -21,7 +21,7 @@ from sandwich_bot import config, roblox  # noqa: E402
 from sandwich_bot import layout as L  # noqa: E402
 from sandwich_bot import vision as V  # noqa: E402
 from sandwich_bot.capture import screen_points  # noqa: E402
-from sandwich_bot.game import Game, MachineBusy  # noqa: E402
+from sandwich_bot.game import Game  # noqa: E402
 from sandwich_bot.inputs import Controller, Inputs  # noqa: E402
 from sandwich_bot.scheduler import Scheduler  # noqa: E402
 
