@@ -122,17 +122,23 @@ def _orange_frac(c: np.ndarray) -> float:
     return float(m.mean())
 
 
-def in_game(frame: Frame) -> bool:
-    """Home button + floor button clearly visible => we are in the game HUD.
-
-    (False while a dialog dims the screen or a toast covers the top bar.)
-    """
+def home_visible(frame: Frame) -> bool:
+    """The Home button is clearly visible: in the game, though perhaps off our
+    own plot (the floor button disappears there)."""
     home = frame.crop((0.585, 0.050, 0.715, 0.098))
-    if _orange_frac(home) <= 0.6 or _orange_frac(frame.crop((0.485, 0.047, 0.515, 0.096))) <= 0.3:
+    if _orange_frac(home) <= 0.6:
         return False
     # dialogs (Disconnected, purchase) blur/dim the HUD: the Home text loses its sharpness
     sharp = cv2.Laplacian(cv2.cvtColor(home, cv2.COLOR_BGR2GRAY), cv2.CV_64F).var()
     return sharp > 800
+
+
+def in_game(frame: Frame) -> bool:
+    """Home button + floor button clearly visible => in the game HUD, on our plot.
+
+    (False while a dialog dims the screen or a toast covers the top bar.)
+    """
+    return _orange_frac(frame.crop((0.485, 0.047, 0.515, 0.096))) > 0.3 and home_visible(frame)
 
 
 def floor(frame: Frame) -> str | None:
@@ -193,12 +199,20 @@ class Target:
     has_sign: bool
 
 
-def _is_free_sign(text: str) -> bool:
+def _is_free_sign(text: str, machine: str | None = None) -> bool:
+    """An empty machine's sign: boards (top floor) say PLACE FOOD, toasters and
+    pans INSERT FOOD -- a ground sign seen through the floor opening is no board."""
     low = text.lower().replace(" ", "")
+    if machine == "board":
+        return "place" in low or low.startswith("pla")
+    if machine in ("toaster", "pan"):
+        # also only its start or end peeking out past the sandwich or its flag
+        # ('INSE', 'RT FOOD'); a board's PLACE FOOD ends in 'efood'
+        return "insert" in low or low.startswith("ins") or low.endswith("tfood")
     return any(k in low for k in ("insertfood", "placefood", "insert", "place", "food"))
 
 
-def machine_targets(frame: Frame, machine: str, cfg: dict) -> list[Target]:
+def machine_targets(frame: Frame, machine: str, cfg: dict, unsigned_ok: bool = False) -> list[Target]:
     """Highlighted (empty) machines, best first.
 
     A blob is trusted when a free-machine sign ('INSERT FOOD'/'PLACE FOOD') is
@@ -208,15 +222,25 @@ def machine_targets(frame: Frame, machine: str, cfg: dict) -> list[Target]:
     blobs = green_blobs(frame, machine, cfg)
     if not blobs:
         return []
-    signs = [b for b in frame.text if _is_free_sign(b.text) and not _whiteish(frame.img, b)]
-    min_area = cfg["highlight_min_area_frac"] * frame.W * frame.H
+    signs = [b for b in frame.text if _is_free_sign(b.text, machine) and not _whiteish(frame.img, b)]
     out: list[Target] = []
     for bl in blobs:
         w, h = bl.x1 - bl.x0, bl.y1 - bl.y0
         has = any(bl.x0 - 0.5 * w <= s.cx <= bl.x1 + 0.5 * w and bl.y0 - 2.2 * h <= s.cy <= bl.y1 + 0.3 * h
                   for s in signs)
-        if has or bl.area >= 8 * min_area:
+        if has:
             out.append(Target(bl, has))
+    if not out and unsigned_ok and machine != "board":
+        # a glow whose sign the flag or sandwich hides: only at the height of the
+        # machine row, and never the Collect pad under its label (upstairs the
+        # sandwich tower comes through the floor in nearly the board colour: never)
+        labels = [b for b in frame.text if tm.ratio(b.text, "Collect") >= 0.8]
+        for bl in blobs:
+            if not (0.22 * frame.H <= bl.cy <= 0.48 * frame.H):
+                continue
+            if any(abs(bl.cx - c.cx) < 0.1 * frame.W and 0 <= bl.cy - c.cy < 0.2 * frame.H for c in labels):
+                continue
+            out.append(Target(bl, False))
     # unsigned blobs are only a last resort (could be a timer screen or the lever)
     if any(t.has_sign for t in out):
         out = [t for t in out if t.has_sign]
@@ -319,6 +343,7 @@ class Collect:
     y: float
     value: float | None
     raw: str
+    h: float = 0.0          # text height in pixels
 
 
 def find_collect(frame: Frame) -> Collect | None:
@@ -337,7 +362,7 @@ def find_collect(frame: Frame) -> Collect | None:
         vb = min(vals, key=lambda b: abs(b.cx - c.cx) + abs(b.cy - c.cy))
         raw = vb.text
         val = tm.parse_money(vb.text)
-    return Collect(c.cx, c.cy, val, raw)
+    return Collect(c.cx, c.cy, val, raw, c.h)
 
 
 def read_balance(frame: Frame) -> float | None:
@@ -369,6 +394,7 @@ class Sign:
     y: float
     seconds: int | None    # None => free sign (INSERT/PLACE FOOD)
     text: str
+    h: float = 0.0         # text height in pixels
 
 
 def read_signs(frame: Frame, roi) -> list[Sign]:
@@ -377,12 +403,13 @@ def read_signs(frame: Frame, roi) -> list[Sign]:
     for b in frame.ocr(roi):
         t = b.text.strip()
         low = t.lower().replace(" ", "")
-        if "insertfood" in low or "placefood" in low or low in ("insert", "food"):
-            out.append(Sign(b.cx, b.cy, None, t))
+        # a free sign, also when only its start peeks out ('INSE' behind the sandwich)
+        if "insertfood" in low or "placefood" in low or low in ("insert", "food") or low.startswith(("inse", "plac")):
+            out.append(Sign(b.cx, b.cy, None, t, b.h))
             continue
         s = tm.parse_timer(t)
         if s is not None and 0 <= s <= 3 * 3600:
-            out.append(Sign(b.cx, b.cy, s, t))
+            out.append(Sign(b.cx, b.cy, s, t, b.h))
     return out
 
 
@@ -435,7 +462,8 @@ class Disconnect:
 
 
 def disconnected(frame: Frame) -> Disconnect | None:
-    d = [b for b in frame.text if tm.ratio(b.text, "Disconnected") >= 0.8 or "error code" in b.text.lower()]
+    # the word itself ('Connected' alone scores 0.86 against it, so no fuzzy ratio)
+    d = [b for b in frame.text if "isconnect" in tm.norm(b.text).replace(" ", "") or "error code" in b.text.lower()]
     if not d:
         return None
     rec = [b for b in frame.text if re.match(r"^rec\w{2,6}t$", b.text.strip().lower())]

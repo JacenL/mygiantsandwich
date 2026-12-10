@@ -63,6 +63,7 @@ class Bot:
                          debug_dir=os.path.join(ROOT, "debug"))
         self.monitor = InputMonitor(self.ctl, self.inp, auto_pause=not args.no_auto_pause)
         self.failures = 0
+        self.held_failures = 0          # times the held food's machine was not found free
         self.started_up = False
         self.last_safety = 0.0
         self.last_summary = 0.0
@@ -79,6 +80,7 @@ class Bot:
         if self.sched.learned.get("holding") != key:
             self.sched.learned["holding"] = key
             self.sched.save()
+            self.held_failures = 0
 
     def _on_state(self, msg: str):
         notify(f"Bot {msg}")
@@ -121,7 +123,9 @@ class Bot:
             time.sleep(min(2.0, max(0.05, t_end - now)))
 
     # ---------------------------------------------------------------- trip
-    def trip(self, wanted_keys: set[str]):
+    def trip(self, wanted_keys: set[str], deliver: bool = True):
+        """Fetch one of ``wanted_keys`` and deliver it. With ``deliver=False``
+        (every machine busy) only fetch it and keep it until its machine frees."""
         g = self.game
         fr = g.home()
         if V.holding_food(fr):
@@ -142,15 +146,32 @@ class Bot:
                 self.holding = None
                 self.once_done.add(food.key)
                 return
-            raise NoFreeMachine("unknown held food")
+            if self.holding:
+                raise NoFreeMachine(candidates[0].machine)
+            # unknown food that fits nowhere right now: not worth blocking every trip for
+            if not g.trash("unknown held food with no free machine"):
+                raise NeedRecovery("could not trash the unknown held food")
+            return
+        lost = FOODS[self.holding] if self.holding else None
         self.holding = None
+        if lost is not None:
+            # we thought we carried it, but the hands are empty: it went into a
+            # machine before an interruption, which may still need starting. Then
+            # fetch whatever is wanted now -- not only that food again.
+            log.info("not holding %s any more; checking its %s, then choosing again", lost.name, lost.machine)
+            wanted_keys = self._wanted_keys()
         try:
-            if g.finish_pending(fr, floor="ground"):
+            if lost is not None and lost.floor == "top":
+                g.go_up()
+                g.finish_pending(g.snap(), floor="top", peek=True)
+                g.home()
+            elif g.finish_pending(fr, floor="ground", peek=lost is not None):
                 g.home()
         except NeedRecovery as e:
             log.warning("pending machine: %s", e)
             g.home()
-        wanted_keys = self._verify_unknowns(wanted_keys)
+        if deliver:
+            wanted_keys = self._verify_unknowns(wanted_keys)
         if not wanted_keys:
             return
         key = g.roll(wanted_keys)
@@ -160,11 +181,28 @@ class Bot:
         if not g.buy(food):
             raise NeedRecovery(f"could not buy {food.name}")
         self.holding = key
-        g.collect()
+        # money is rarely short: only walk to the Collect pad when the balance is low
+        # misreads lose digits or the suffix ('37.78Qa' as '37.7B'), so a single low
+        # reading proves nothing: the best of three must be low
+        reads = [b for b in (V.read_balance(g.snap()) for _ in range(3)) if b is not None]
+        bal = max(reads) if reads else None
+        if bal is not None and bal < self.cfg["collect_below"]:
+            log.info("balance looks low (%s): collecting", ", ".join(f"{b:.4g}" for b in reads))
+            g.collect()
+        if not deliver:
+            log.info("holding %s until a %s frees up", food.name, food.machine)
+            return
         g.deliver(food)
         self.holding = None
         self.once_done.add(food.key)
         g.home()
+
+    def _wanted_keys(self, now: float | None = None) -> set[str]:
+        """Foods worth fetching now (a free or unknown machine of their type)."""
+        wanted = self.sched.wanted(now or time.time())
+        if self.args.once:
+            wanted = [f for f in wanted if f.key not in self.once_done]
+        return {f.key for f in wanted}
 
     def _verify_unknowns(self, wanted_keys: set[str]) -> set[str]:
         """Never buy a food whose machines are only 'unknown' (not seen free):
@@ -174,7 +212,10 @@ class Bot:
         out = set()
         for key in sorted(wanted_keys, key=lambda k: FOODS[k].priority):
             food = FOODS[key]
-            if self.sched.free_count(food.machine, now) > 0:
+            # trust 'free' only from a fresh look: an expired timer may have been a
+            # misread, and a bought food with nowhere to go blocks every other trip
+            fresh = now - self.game.scanned_at.get(food.floor, 0) < (60 if food.floor == "ground" else 120)
+            if fresh and self.sched.free_count(food.machine, now) > 0:
                 out.add(key)
                 continue
             if food.floor == "ground":
@@ -187,19 +228,6 @@ class Bot:
                 self.sched.presume_busy(food.machine, self.T["unknown_recheck_s"])
                 log.info("no confirmed free %s; will recheck in %ds", food.machine, self.T["unknown_recheck_s"])
         return out
-
-    def maybe_preroll(self):
-        """Nothing is free yet: roll the next needed food and leave it waiting."""
-        soon = self.sched.soon(self.T["preroll_window_s"])
-        if not soon or self.args.no_preroll:
-            return
-        fr = self.game.home()
-        lab = V.read_label(fr)
-        if lab and lab.confident and lab.food in {f.key for f in soon}:
-            return  # already waiting on the pedestal
-        key = self.game.roll({f.key for f in soon}, max_pulls=150)
-        if key:
-            log.info("pre-rolled %s; it waits on the pedestal", key)
 
     # ---------------------------------------------------------------- loop
     def step(self):
@@ -216,37 +244,59 @@ class Bot:
         now = time.time()
         if self.args.once and len(self.once_done) >= len(FOODS):
             raise Stopped("--once finished")
+        foods = self._foods()
         # carrying something already: it can only go into its own machine type
         if self.holding:
             food = FOODS[self.holding]
-            t = self.sched.next_ready(food.machine, now)
+            if self.held_failures:
+                # its machine was not found free: read the real timers again
+                (self.game.scan_top if food.floor == "top" else self.game.scan_ground)()
+                now = time.time()
+            # after a failed look, only timers actually read count for the held food
+            t = self.sched.next_ready(food.machine, now, known_only=self.held_failures > 0)
+            alt = self.sched.next_event(now, [f for f in foods if f.key != food.key], known_only=True)
+            if self.held_failures >= 3 or (alt and t - alt[0] > self.T["switch_margin_s"]):
+                why = (f"no free {food.machine} found {self.held_failures} times" if self.held_failures >= 3 else
+                       f"a {alt[1].machine} frees at {_hm(alt[0])}, the {food.machine} only at {_hm(t)}")
+                self._drop_held(why)
+                return
+            if t == float("inf"):
+                t = now + 60                     # no timer read for it at all: look again soon
             if t > now:
-                log.info("holding %s; waiting for a free %s at %s", food.name, food.machine,
-                         time.strftime("%H:%M:%S", time.localtime(t)))
+                log.info("holding %s; waiting for a free %s at %s (%s)", food.name, food.machine,
+                         time.strftime("%H:%M:%S", time.localtime(t)), self.sched.summary())
                 self.idle_until(t)
             self.trip({food.key})
             return
-        wanted = self.sched.wanted(now)
-        if self.args.once:
-            wanted = [f for f in wanted if f.key not in self.once_done]
+        wanted = self._wanted_keys(now)
         if wanted:
-            self.trip({f.key for f in wanted})
+            self.trip(wanted)
             return
-        nxt = self.sched.next_event(now)
+        # real timers decide what to fetch; an unknown machine's recheck time is not one
+        nxt = self.sched.next_event(now, foods, known_only=True) or self.sched.next_event(now, foods)
         if nxt is None:
             if self.args.once:
                 raise Stopped("--once: nothing left to do")
             self.idle_until(now + 60)
             return
+        # every machine is busy: fetch the food whose machine frees first now, and
+        # keep it until then (the roll takes a while anyway)
         wake, food = nxt
-        if wake - now > self.T["preroll_window_s"] - 60:
-            # far away: sleep until shortly before it, then come back to pre-roll
-            log.info("all machines busy; next free: %s at %s (%s)", food.machine,
-                     time.strftime("%H:%M:%S", time.localtime(wake)), self.sched.summary())
-            self.idle_until(wake - 120)
-            return
-        self.maybe_preroll()
-        self.idle_until(wake)
+        log.info("all machines busy; a %s frees first, at %s: fetching %s now (%s)", food.machine,
+                 time.strftime("%H:%M:%S", time.localtime(wake)), food.name, self.sched.summary())
+        self.trip({food.key}, deliver=False)
+
+    def _foods(self):
+        """Foods still in play (all of them, or the ones not yet done with --once)."""
+        return [f for f in FOODS.values() if not (self.args.once and f.key in self.once_done)]
+
+    def _drop_held(self, why: str):
+        """Trash the held food: it is the wrong one to wait with."""
+        g = self.game
+        fr = g.home()
+        if V.holding_food(fr) and not g.trash(why):
+            raise NeedRecovery("could not trash the held food")
+        self.holding = None
 
     def run(self):
         if not self.preflight():
@@ -282,9 +332,13 @@ class Bot:
                     time.sleep(1)
                 except NoFreeMachine as e:
                     machine = str(e)
-                    log.warning("no empty %s visible; rechecking in %ds", machine, self.T["unknown_recheck_s"])
+                    # holding food blocks everything else: look again soon
+                    recheck = 60 if self.holding else self.T["unknown_recheck_s"]
+                    if self.holding:
+                        self.held_failures += 1
+                    log.warning("no empty %s visible; rechecking in %ds", machine, recheck)
                     if machine in self.sched.slots:
-                        self.sched.presume_busy(machine, self.T["unknown_recheck_s"])
+                        self.sched.presume_busy(machine, recheck)
                     else:
                         time.sleep(60)
                 except NeedRecovery as e:
@@ -377,6 +431,10 @@ class Bot:
             notify("STOPPED: the bot could not recover by itself. Please check Roblox.")
 
 
+def _hm(t: float) -> str:
+    return "an unknown time" if t == float("inf") else time.strftime("%H:%M:%S", time.localtime(t))
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="My Giant Sandwich AFK bot")
     ap.add_argument("--dry-run", action="store_true", help="pull the lever N times without buying, log labels")
@@ -384,7 +442,6 @@ def main(argv=None):
     ap.add_argument("--once", action="store_true", help="deliver one of each food, then exit")
     ap.add_argument("--skip-scan", action="store_true", help="skip the startup timer scan")
     ap.add_argument("--no-rescue", action="store_true", help="never call Claude")
-    ap.add_argument("--no-preroll", action="store_true")
     ap.add_argument("--no-auto-pause", action="store_true", help="only F8/F9 pause/stop")
     ap.add_argument("--no-monitor-ok", action="store_true", help="run even if the input monitor cannot start")
     ap.add_argument("-v", "--verbose", action="store_true")

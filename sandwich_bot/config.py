@@ -63,12 +63,14 @@ DEFAULTS: dict = {
     # ---------------------------------------------------------- colours (HSV, OpenCV 0..180)
     "highlight_hsv": {
         "toaster": [[64, 45, 70], [80, 140, 165]],
-        "pan": [[62, 95, 35], [90, 210, 130]],
+        "pan": [[54, 95, 35], [90, 210, 130]],     # live glow measured at H 57-65
         "board": [[25, 120, 160], [38, 200, 235]],
     },
     "highlight_min_area_frac": 0.0006,   # of screen area (≈3.5k px at 3024x1964)
     "hover_hsv": [[45, 90, 70], [85, 255, 255]],
     "hover_min_delta_frac": 0.00008,     # green pixels gained when hovering a part
+    # only walk to the Collect pad when the balance (bottom left) is below this
+    "collect_below": 1e15,               # 1 Qa
     # a loaded-but-unstarted pan's knob pulses dark<->bright green (live: H 58-71, S 115-150, V 60-160)
     "part_hsv": [[50, 70, 40], [82, 220, 215]],
     "part_min_area_frac": 0.002,         # ≈12k px at 3024x1964 (the knob up close is ≈85k)
@@ -86,7 +88,7 @@ DEFAULTS: dict = {
         "after_floor_s": 1.2,
         "ready_margin_s": 3,
         "lead_time_s": 45,
-        "preroll_window_s": 300,
+        "switch_margin_s": 120,       # drop the held food if another machine frees this much sooner
         "anti_afk_every_s": 480,
         "safety_check_every_s": 30,
         "unknown_recheck_s": 300,

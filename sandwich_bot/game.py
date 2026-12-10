@@ -8,13 +8,14 @@ from __future__ import annotations
 
 import logging
 import math
+import statistics
 import time
 
 from . import roblox
 from . import textmatch as tm
 from . import vision as V
 from .capture import Frame, snap
-from .config import FOODS, Food
+from .config import FOOD_BY_MACHINE, FOODS, Food
 from .inputs import Controller, Inputs
 from .notify import notify
 from .scheduler import Scheduler
@@ -28,6 +29,56 @@ class NeedRecovery(Exception):
 
 class NoFreeMachine(Exception):
     """Holding food but no empty machine of that type could be found."""
+
+
+def _distinct(ready_ats: list[float], n: int) -> list[float]:
+    """Machine ready-times from several readings: one machine read in two views
+    agrees within ~1 s (two machines can be 8 s apart). A reading exactly an hour
+    short of another is that timer with its hour dropped ('44:27' for '1:44:27').
+    If more than ``n`` are left, the ones read only once go first (misreads)."""
+    ready_ats = [r for r in ready_ats if not any(abs(o - r - 3600) <= 3 for o in ready_ats)]
+    groups: list[list[float]] = []
+    for r in sorted(ready_ats):
+        if groups and r - groups[-1][-1] <= 3:
+            groups[-1].append(r)
+        else:
+            groups.append([r])
+    if len(groups) > n:
+        groups = sorted(groups, key=lambda g: -len(g))[:n]
+    return sorted(sum(g) / len(g) for g in groups)
+
+
+def _merge_ground(view_signs: list, view_ts: list[float], mid0: float):
+    """Toaster/pan readings from the straight-on Home view (first) and turned views.
+
+    Straight on, toasters are left of the plate and pans right of it. Turning the
+    camera swings it round the character, so the machines (far) shift more than
+    the plate (near) and a pan by the sandwich can land left of it: map each
+    turned view back by the machines' own shift, measured on timers seen in both
+    views (a view with fewer than two such matches is not used).
+    Returns ({machine: [ready_at, ...]}, {machine: most free signs in one view})."""
+    reads: dict[str, list[float]] = {"toaster": [], "pan": []}
+    frees = {"toaster": 0, "pan": 0}
+    base = [(x, view_ts[0] + x.seconds) for x in view_signs[0] if x.seconds is not None]
+    for i, signs in enumerate(view_signs):
+        if i == 0:
+            shift = 0.0
+        else:
+            d = [x.x - y.x for x in signs if x.seconds is not None
+                 for y, r in base if abs(view_ts[i] + x.seconds - r) <= 2]
+            if len(d) < 2:
+                continue
+            shift = statistics.median(d)
+        in_view = {"toaster": 0, "pan": 0}
+        for x in signs:
+            m = "toaster" if x.x - shift < mid0 else "pan"
+            if x.seconds is None:
+                in_view[m] += 1
+            elif x.seconds <= FOOD_BY_MACHINE[m].cook_s + 5:
+                reads[m].append(view_ts[i] + x.seconds)
+        for m in in_view:
+            frees[m] = max(frees[m], in_view[m])
+    return reads, frees
 
 
 class Game:
@@ -44,6 +95,7 @@ class Game:
         self.S = cfg["screen"]
         self.anchor = tuple(self.S["char_anchor"])
         self.private_failures = 0
+        self.scanned_at: dict[str, float] = {}   # floor -> time of the last timer scan
         for k in [k for k in sched.learned if k.startswith("part_")]:
             sched.learned.pop(k)
         self.last_input_time = time.time()
@@ -62,19 +114,22 @@ class Game:
     def px_to_pts(self, fr: Frame, x: float, y: float) -> tuple[float, float]:
         return self.inp.to_points(x, y, fr.W, fr.H)
 
-    def save_debug(self, fr: Frame, tag: str, boxes=()):
-        """Save a half-size copy of a Roblox frame, optionally with (x0, y0, x1, y1, bgr) boxes."""
+    def save_debug(self, fr: Frame, tag: str, boxes=(), stamp: bool = True):
+        """Save a half-size copy of a Roblox frame, optionally with (x0, y0, x1, y1, bgr)
+        boxes. ``stamp=False`` keeps one file per tag (the latest), for frequent views."""
         if not self.debug_dir:
             return
         import os
         import cv2
         os.makedirs(self.debug_dir, exist_ok=True)
-        p = os.path.join(self.debug_dir, f"{time.strftime('%Y%m%d-%H%M%S')}_{tag}.jpg")
+        name = f"{time.strftime('%Y%m%d-%H%M%S')}_{tag}.jpg" if stamp else f"latest_{tag}.jpg"
+        p = os.path.join(self.debug_dir, name)
         img = fr.img.copy() if boxes else fr.img
         for x0, y0, x1, y1, col in boxes:
             cv2.rectangle(img, (int(x0), int(y0)), (int(x1), int(y1)), col, 6)
         cv2.imwrite(p, cv2.resize(img, (fr.W // 2, fr.H // 2)), [cv2.IMWRITE_JPEG_QUALITY, 70])
-        log.info("saved debug frame %s", p)
+        if stamp:
+            log.info("saved debug frame %s", p)
 
     # ---------------------------------------------------------------- safety
     def guard(self, fr: Frame | None = None) -> Frame:
@@ -86,8 +141,17 @@ class Game:
         if pw is not None:
             self.close_purchase(fr, pw)
             raise NeedRecovery("purchase window was open (closed with X)")
-        if V.disconnected(fr):
-            raise NeedRecovery("disconnected")
+        dc = V.disconnected(fr)
+        if dc:
+            # a real disconnect box stays; a passing word does not (e.g. a Terminal
+            # window's 'disconnected' caught mid Space switch). Look again first.
+            self.sleep(1.0)
+            fr2 = self.snap()
+            front = self.inp.focus_check() if self.inp.focus_check else True
+            if front and not V.in_game(fr2) and V.disconnected(fr2):
+                raise NeedRecovery(f"disconnected ({dc.text})")
+            log.info("ignored a passing 'disconnected' reading (%s)", dc.text)
+            return fr2
         return fr
 
     def close_purchase(self, fr: Frame, pw: V.PurchaseWindow):
@@ -159,7 +223,7 @@ class Game:
         for attempt in range(4):
             self.ensure_focus()
             fr = self.guard()
-            if not V.in_game(fr):
+            if not V.home_visible(fr):           # (off our plot the floor button goes; Home still works)
                 raise NeedRecovery("not in game")
             self.close_emote_wheel(fr)
             self.inp.click_norm(*self.S["home_btn"])
@@ -182,7 +246,7 @@ class Game:
         """Screen x (0..1) of the pedestal/plate: the Collect label, or the
         food label floating over the pedestal when food hides 'Collect'."""
         c = V.find_collect(fr)
-        if c is not None:
+        if c is not None and c.h >= 0.014 * fr.H:   # ours is ~0.023 H at Home; smaller = someone else's
             return c.x / fr.W
         lab = V.read_label(fr)
         if lab is not None:
@@ -221,6 +285,13 @@ class Game:
         fr = self.snap()
         for step in range(max_steps):
             x = locate_x(fr)
+            if x is None and last_x is not None:
+                est = last_x + (-1 if (last_key == "right") == (cam_dir > 0) else 1) * 0.8 * last_dur
+                if abs(est - target) <= max(tol, 0.06):
+                    # lost just as it reached the middle: hidden there (held food
+                    # covers the Collect label), not turned away
+                    log.info("camera aligned (%s hidden at the centre, est. x=%.3f)", what, est)
+                    return fr, True
             if x is None:
                 if not sweep:
                     if last_key is not None and not undone:
@@ -283,12 +354,14 @@ class Game:
                 return fr
         raise NeedRecovery("could not go to the top floor")
 
-    def rotate(self, direction: int = 1):
-        """Turn the camera ~45° (arrow keys; right-drag fallback via config)."""
+    def rotate(self, direction: int = 1, ms: float | None = None):
+        """Turn the camera (arrow keys; right-drag fallback via config). The
+        default 350 ms is ~25 degrees (measured live: ~0.8 screen-widths/s)."""
         if self.cfg.get("rotate_method", "keys") == "drag":
             self.inp.right_drag(self.cfg.get("rotate_drag_pts", 120) * direction)
         else:
-            self.inp.hold(["right" if direction > 0 else "left"], self.cfg["servo"]["rotate_key_ms"] / 1000)
+            ms = ms or self.cfg["servo"]["rotate_key_ms"]
+            self.inp.hold(["right" if direction > 0 else "left"], ms / 1000)
         self.sleep(0.15)
 
     def servo(self, locate, arrived, *, max_steps: int | None = None, search_rotations: int = 8):
@@ -348,7 +421,7 @@ class Game:
         p = V.find_prompt(fr)
         if not (p and p.action == "Pull Lever"):
             fr = self.home()
-        # something good may already be waiting (pre-roll)
+        # something good may already be waiting (left over from an earlier roll)
         lab = V.read_label(fr)
         if lab and lab.food in wanted and lab.confident:
             self.sleep(0.15)
@@ -408,6 +481,7 @@ class Game:
 
     def buy(self, food: Food) -> bool:
         """Step onto the pedestal and buy the food (only if not holding)."""
+        blanks = 0
         for i in range(14):
             fr = self.snap()
             if V.holding_food(fr):
@@ -416,6 +490,10 @@ class Game:
             if p and p.action == "Buy Food":
                 got, _ = tm.match_food(p.obj)
                 if got != food.key:
+                    if not p.obj.strip() and blanks < 4:
+                        blanks += 1             # the food name was not read this time: look again
+                        self.sleep(0.2)
+                        continue
                     log.warning("pedestal holds %r, not %s", p.obj, food.name)
                     return False
                 if self.press_e("Buy Food", food=food):
@@ -452,6 +530,31 @@ class Game:
         log.info("collect: balance did not go up (pad empty or not reached)")
         return False
 
+    def trash(self, why: str) -> bool:
+        """Throw the held food away with the red Trash button (bottom centre).
+
+        The button is on the no-click list; this is its one deliberate use. It
+        only clicks the button's own 'Trash' label, and only while holding food
+        with no purchase window open. Returns True once the hands are empty."""
+        for attempt in range(3):
+            fr = self.guard()
+            if not V.holding_food(fr):
+                return True
+            labels = [b for b in fr.ocr(tuple(self.S["trash_roi"]))
+                      if tm.ratio(b.text, "Trash") >= 0.7 or "trash" in b.text.lower()]
+            if not labels:
+                return False
+            b = labels[0]
+            log.warning("trashing the held food: %s", why)
+            self.inp.click(*self.px_to_pts(fr, b.cx, b.cy), allow_masked=True)
+            self.inp.move(self.inp.Wp * 0.5, self.inp.Hp * 0.85)
+            for _ in range(5):
+                self.sleep(0.3)
+                if not V.holding_food(self.snap()):
+                    self.sched.count("trashed")
+                    return True
+        return False
+
     # ------------------------------------------------------------ delivering
     def deliver(self, food: Food) -> float:
         """Carry the held food into an empty machine and start it. Returns ready_at."""
@@ -464,7 +567,8 @@ class Game:
         ax, ay = self.anchor
 
         def locate(f: Frame):
-            ts = V.machine_targets(f, food.machine, self.cfg)
+            # on the ground a glow whose sign is hidden (flag, sandwich) is fine too
+            ts = V.machine_targets(f, food.machine, self.cfg, unsigned_ok=food.floor == "ground")
             if not ts:
                 return None
             best = min(ts, key=lambda t: (not t.has_sign,
@@ -476,13 +580,44 @@ class Game:
             p = V.find_prompt(f)
             return bool(p and p.action == "Insert")
 
-        fr = self.servo(locate, arrived)
+        if food.floor == "ground":
+            fr = self.servo(locate, arrived, search_rotations=0)
+            # from the lever the sandwich and its flag hide the machines right behind
+            # them, whichever way the camera turns: step towards that row (sideways,
+            # then forwards past the flag) and look again after each step
+            side = "a" if food.machine == "toaster" else "d"
+            for key in (side, side, "w", "w"):
+                if fr is not None:
+                    break
+                self.inp.hold([key], 0.35)
+                self.sleep(0.3)
+                fr = self.servo(locate, arrived, search_rotations=0)
+        else:
+            fr = self.servo(locate, arrived, search_rotations=10)    # ~39 degrees a turn: a full circle
         if fr is None:
-            if not V.machine_targets(self.snap(), food.machine, self.cfg):
+            self.save_debug(self.snap(), f"no_free_{food.machine}")
+            log.info("no empty %s reached; trying once more from a fresh view", food.machine)
+            self.home()
+            if food.floor == "top":
+                self.go_up()
+            fr = self.servo(locate, arrived, search_rotations=10)
+        if fr is None:
+            last = self.snap()
+            if not V.machine_targets(last, food.machine, self.cfg):
+                self.save_debug(last, f"no_free_{food.machine}")
                 raise NoFreeMachine(food.machine)
             raise NeedRecovery(f"could not reach an empty {food.machine}")
-        if not self.press_e("Insert"):
-            raise NeedRecovery("Insert prompt vanished")
+        for attempt in range(3):
+            if self.press_e("Insert"):
+                break
+            # a neighbour's prompt (e.g. a running machine's 'Finish Food') took over:
+            # step a little and walk up to the empty one again
+            self.inp.hold(["s"], 0.15)
+            fr = self.servo(locate, arrived, max_steps=12, search_rotations=0)
+            if fr is None:
+                raise NeedRecovery("Insert prompt vanished")
+        else:
+            raise NeedRecovery("Insert prompt kept switching to another machine")
         self.sleep(0.6)
         fr = self.snap()
         if V.holding_food(fr):
@@ -562,7 +697,7 @@ class Game:
         self.inp.move(self.inp.Wp * 0.5, self.inp.Hp * 0.85)
         if sweep:
             log.info("'%s' sign not in view; turning to look for it", food.start_sign)
-        self.center_on(sx, what=food.start_sign.lower(), target=0.5, tol=0.05,
+        self.center_on(sx, what=food.start_sign.lower(), target=0.5, tol=0.12,
                        max_steps=26 if sweep else 8, sweep=sweep)
         self.sleep(0.3)                          # let the camera settle before sampling
         fr = self.snap()
@@ -572,11 +707,8 @@ class Game:
         """The part to click: the green part that pulses (sampled over ~1.4 s),
         nearest the CLICK sign. For a pan, a solid green knob below the sign is
         accepted too (the knob is green whatever the pulse phase)."""
-        frames = self._sample(7)
+        frames = self._sample(4)                 # ~0.8 s: usually enough to see the pulse
         fr = frames[-1]
-        cands = [(p, "pulsing") for p in V.pulsing_parts(frames, self.cfg)]
-        if not cands and food.machine == "pan":
-            cands = [(p, "green") for p in V.green_parts(fr, self.cfg) if sign is None or p.cy > sign.cy]
         h = max(sign.h, 0.02 * fr.H) if sign is not None else 0.03 * fr.H
         ref = (sign.cx, sign.cy) if sign is not None else (self.anchor[0] * fr.W, self.anchor[1] * fr.H)
 
@@ -588,8 +720,14 @@ class Game:
                 return False                     # the sign's own lettering
             return abs(p.cx - ref[0]) <= 18 * h and abs(p.cy - ref[1]) <= 18 * h
 
-        allc = cands
-        cands = [c for c in cands if ok(c[0])]
+        allc = [(p, "pulsing") for p in V.pulsing_parts(frames, self.cfg)]
+        if not any(ok(p) for p, _ in allc):
+            frames += self._sample(3)            # a full ~1.2 s pulse
+            fr = frames[-1]
+            allc = [(p, "pulsing") for p in V.pulsing_parts(frames, self.cfg)]
+        if not allc and food.machine == "pan":
+            allc = [(p, "green") for p in V.green_parts(fr, self.cfg) if sign is None or p.cy > sign.cy]
+        cands = [c for c in allc if ok(c[0])]
         best = min(cands, key=lambda c: math.hypot(c[0].cx - ref[0], c[0].cy - ref[1])) if cands else None
         boxes = [(p.x0, p.y0, p.x1, p.y1, (0, 255, 255)) for p, _ in allc]
         if sign is not None:
@@ -695,11 +833,27 @@ class Game:
         self.inp.move(self.inp.Wp * 0.5, self.inp.Hp * 0.85)
         raise NeedRecovery(f"could not find the {food.start_sign.split()[-1].lower()} to click")
 
-    def finish_pending(self, fr: Frame, floor: str) -> bool:
+    def finish_pending(self, fr: Frame, floor: str, peek: bool = False) -> bool:
         """A machine on this floor shows 'CLICK LEVER/KNOB/KNIFE' (loaded but never
-        started, e.g. after an interrupted trip): walk to it and start it."""
+        started, e.g. after an interrupted trip): walk to it and start it.
+
+        ``peek``: one is probably there (food went in, then the trip broke off),
+        so look harder -- on the ground, step right once (from Home the flag on
+        the sandwich can hide a pan's sign); on the top floor, turn full circle."""
         want = {"ground": ("strudel", "raspberry"), "top": ("kiwi",)}[floor]
         pend = [(k, b) for k, b in V.click_signs(fr) if k in want]
+        if not pend and peek:
+            log.info("looking for an unstarted machine on the %s floor", floor)
+            for i in range(1 if floor == "ground" else 16):
+                if floor == "ground":
+                    self.inp.hold(["d"], 0.3)
+                    self.sleep(0.35)
+                else:
+                    self.rotate(1)
+                fr = self.snap()
+                pend = [(k, b) for k, b in V.click_signs(fr) if k in want]
+                if pend:
+                    break
         if not pend:
             return False
         key, _ = max(pend, key=lambda kb: kb[1].h)
@@ -728,17 +882,26 @@ class Game:
 
     # ----------------------------------------------------------- scanning
     def scan_ground(self) -> None:
-        """Read toaster + pan timers from the Home view."""
+        """Read toaster + pan timers from the Home view. Straight on, the sandwich
+        tower hides one toaster's sign and the flag one pan's, and the paid buttons
+        cover the last pan: look a little to each side too and merge the views."""
         fr = self.home()
-        signs = V.read_signs(fr, tuple(self.S["ground_timer_band"]))
-        c = V.find_collect(fr)
-        mid = c.x if c else fr.W * 0.47
-        toasters = [s for s in signs if s.x < mid]
-        pans = [s for s in signs if s.x >= mid]
-        for machine, ss in (("toaster", toasters), ("pan", pans)):
-            timers = [s.seconds for s in ss if s.seconds is not None]
-            frees = sum(1 for s in ss if s.seconds is None)
-            self.sched.observe(machine, timers, frees)
+        self.save_debug(fr, "scan_ground", stamp=False)
+        views = [fr]
+        for key, dur in (("left", 0.15), ("right", 0.30)):
+            self.inp.hold([key], dur)
+            self.sleep(0.25)
+            views.append(self.snap())
+        self.inp.hold(["left"], 0.15)            # roughly back; home() aligns exactly next time
+        band = tuple(self.S["ground_timer_band"])
+        c0 = V.find_collect(fr)
+        reads, frees = _merge_ground([V.read_signs(v, band) for v in views], [v.ts for v in views],
+                                     c0.x if c0 else fr.W * 0.5)
+        now = time.time()
+        for machine in ("toaster", "pan"):
+            ready = _distinct(reads[machine], self.sched.n)
+            self.sched.observe(machine, [int(r - now) for r in ready if r > now], frees[machine], complete=True)
+        self.scanned_at["ground"] = time.time()
         log.info("ground scan: %s", self.sched.summary())
 
     def scan_top(self) -> None:
@@ -746,25 +909,27 @@ class Game:
         self.go_up()
         seen: list[tuple[float, int]] = []   # (time read, seconds) -> ready_at
         frees = 0   # most 'PLACE FOOD' signs visible in any single view (a safe lower bound)
-        for i in range(9):
+        reads = []
+        for i in range(7):                       # 7 x 500 ms of turning (~55 deg each): a full circle
             fr = self.snap()
+            self.save_debug(fr, f"scan_top_{i}", stamp=False)
             in_view = 0
             for s in V.read_signs(fr, (0, 0.12, 0.885, 0.85)):
+                if s.h < 0.010 * fr.H:
+                    continue                     # tiny text: a far screen (e.g. the ground floor below)
                 if s.seconds is None:
                     in_view += 1
-                else:
+                elif s.seconds <= FOODS["kiwi"].cook_s + 5:     # '137:38' is a misread '1:37:38'
                     seen.append((fr.ts, s.seconds))
+                    reads.append(f"{s.text}@{s.x / fr.W:.2f},{s.y / fr.H:.2f}")
             frees = max(frees, in_view)
-            self.rotate(1)
-        ready = sorted(t + s for t, s in seen)
-        distinct: list[float] = []
-        for r in ready:
-            if all(abs(r - d) > 8 for d in distinct):
-                distinct.append(r)
+            self.rotate(1, ms=500)
+        log.info("top scan read %d free sign(s) at most per view; timers: %s", frees, " ".join(reads))
         now = time.time()
-        timers = [int(r - now) for r in distinct if r > now][: self.sched.n]
+        timers = [int(r - now) for r in _distinct([t + s for t, s in seen], self.sched.n) if r > now]
         # boards never seen stay 'unknown' (None) -- never assumed free
         self.sched.observe("board", timers, frees, complete=True)
+        self.scanned_at["top"] = time.time()
         log.info("top scan: %s", self.sched.summary())
         self.home()
 
@@ -804,7 +969,7 @@ class Game:
             # a toast (e.g. the microphone notice) can hide the HUD for a few seconds
             if not roblox.frontmost_is_roblox():
                 roblox.focus()
-            if V.in_game(fr) or self.wait_in_game(15):
+            if V.in_game(fr) or V.home_visible(fr) or self.wait_in_game(15):   # off our plot: Home brings us back
                 self.ensure_focus()
                 self.home()
                 return

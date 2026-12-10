@@ -127,5 +127,33 @@ def test_purchase_window_that_wont_close_stops_everything(g, frame):
 
 
 def test_guard_detects_disconnect(g, frame):
+    feed(g, frame, "disconnected")
+    g.sleep = lambda s: None
     with pytest.raises(NeedRecovery):
         g.guard(frame("disconnected"))
+
+
+def test_guard_ignores_a_passing_disconnect_word(g, frame):
+    feed(g, frame, "after_home_1")        # one second later the game is back
+    g.sleep = lambda s: None
+    assert g.guard(frame("disconnected")) is not None
+
+
+def _clicks(gm):
+    return [p for p in gm.inp.posted if p[0] == "down"]
+
+
+def test_trash_never_clicks_when_not_holding(g, frame):
+    feed(g, frame, "after_home_1")
+    assert g.trash("test") is True
+    assert _clicks(g) == []
+
+
+def test_trash_clicks_only_the_trash_label(g, frame):
+    feed(g, frame, "kiwi_holding_top", "kiwi_holding_top", "after_home_1")
+    g.sleep = lambda s: None
+    assert g.trash("test") is True
+    downs = _clicks(g)
+    assert len(downs) == 1
+    nx, ny = downs[0][1] / SCREEN[0], downs[0][2] / SCREEN[1]
+    assert 0.43 <= nx <= 0.57 and 0.915 <= ny <= 0.985      # on the Trash button, nowhere else

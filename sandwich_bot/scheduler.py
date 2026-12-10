@@ -2,8 +2,9 @@
 
 Each machine type has N slots; a slot holds the epoch time the machine
 becomes free (``ready_at``), or None when unknown. Unknown slots are treated
-as "maybe free" so the bot will try them; a failed attempt marks them busy
-for a while (``presume_busy``).
+as "maybe free" so the bot will look at them; when a look finds nothing free,
+they stay unknown but are not trusted for a while (``presume_busy``) -- no
+made-up timer is ever stored.
 """
 from __future__ import annotations
 
@@ -27,6 +28,7 @@ class Scheduler:
                             "rescues": 0, "rejoins": 0, "purchase_windows": 0, "failures": 0}
         self.spend: dict[str, float] = {}
         self.learned: dict = {}            # e.g. hover offsets per machine
+        self.skip_until: dict[str, float] = {m: 0.0 for m in MACHINES}   # unknowns not trusted before this
         self.load()
 
     # --------------------------------------------------------- persistence
@@ -58,46 +60,45 @@ class Scheduler:
         now = now or time.time()
         return sum(1 for r in self.slots[machine] if r is not None and r + self.margin <= now)
 
-    def unknown_count(self, machine: str) -> int:
+    def unknown_count(self, machine: str, now: float | None = None) -> int:
+        """Unknown slots worth a look (none while a recent look found nothing)."""
+        now = now or time.time()
+        if now < self.skip_until.get(machine, 0.0):
+            return 0
         return sum(1 for r in self.slots[machine] if r is None)
 
     def wanted(self, now: float | None = None) -> list[Food]:
         """Foods worth fetching right now (a free or unknown machine), best first."""
         now = now or time.time()
         out = [f for f in FOODS.values()
-               if self.free_count(f.machine, now) > 0 or self.unknown_count(f.machine) > 0]
+               if self.free_count(f.machine, now) > 0 or self.unknown_count(f.machine, now) > 0]
         return sorted(out, key=lambda f: f.priority)
 
-    def next_event(self, now: float | None = None) -> tuple[float, Food] | None:
-        """Earliest time any machine becomes free, and which food it needs."""
+    def next_event(self, now: float | None = None, foods=None,
+                   known_only: bool = False) -> tuple[float, Food] | None:
+        """Earliest time a machine becomes free (or worth a look), and its food.
+        ``known_only``: from timers actually read (an unknown machine's recheck
+        time is not a time it frees up)."""
         now = now or time.time()
         best = None
-        for f in FOODS.values():
-            for r in self.slots[f.machine]:
-                if r is None:
-                    return now, f
-                t = r + self.margin
-                if best is None or t < best[0]:
-                    best = (t, f)
+        for f in sorted(foods if foods is not None else FOODS.values(), key=lambda f: f.priority):
+            t = self.next_ready(f.machine, now, known_only)
+            if t != float("inf") and (best is None or t < best[0]):
+                best = (t, f)
         return best
 
-    def next_ready(self, machine: str, now: float | None = None) -> float:
-        """When the next machine of this type frees up (now if free/unknown)."""
+    def next_ready(self, machine: str, now: float | None = None, known_only: bool = False) -> float:
+        """When the next machine of this type frees up: now if one is free or
+        unknown; an unknown that is not trusted yet counts from its recheck time.
+        ``known_only``: read timers only (inf if there are none)."""
         now = now or time.time()
-        best = None
-        for r in self.slots[machine]:
-            if r is None:
-                return now
-            t = r + self.margin
-            best = t if best is None else min(best, t)
-        return max(now, best if best is not None else now)
-
-    def soon(self, within_s: float, now: float | None = None) -> list[Food]:
-        """Foods whose machine frees up within the window (for pre-rolling)."""
-        now = now or time.time()
-        out = [f for f in FOODS.values()
-               if any(r is not None and now < r + self.margin <= now + within_s for r in self.slots[f.machine])]
-        return sorted(out, key=lambda f: min(r for r in self.slots[f.machine] if r is not None))
+        s = self.slots[machine]
+        cands = [r + self.margin for r in s if r is not None]
+        if known_only:
+            return max(now, min(cands)) if cands else float("inf")
+        if any(r is None for r in s):
+            cands.append(self.skip_until.get(machine, 0.0))
+        return max(now, min(cands)) if cands else now
 
     # -------------------------------------------------------------- updates
     def started(self, machine: str, ready_at: float, now: float | None = None):
@@ -142,12 +143,15 @@ class Scheduler:
         self.save()
 
     def presume_busy(self, machine: str, recheck_s: float, now: float | None = None):
-        """Tried to deliver but no free machine was visible."""
+        """Looked but no free machine of this type was visible: what we took for
+        free (an expired timer, perhaps a misread) becomes unknown, and unknowns
+        are not trusted for ``recheck_s``."""
         now = now or time.time()
         s = self.slots[machine]
         for i, r in enumerate(s):
-            if r is None or r + self.margin <= now:
-                s[i] = now + recheck_s
+            if r is not None and r + self.margin <= now:
+                s[i] = None
+        self.skip_until[machine] = now + recheck_s
         self.save()
 
     # ----------------------------------------------------------- bookkeeping

@@ -1,12 +1,19 @@
 # My Giant Sandwich bot (macOS)
 
-Keeps all 15 machines cooking in the Roblox game *My Giant Sandwich* and collects the money:
+Keeps all 15 machines cooking in the Roblox game *My Giant Sandwich*:
 
 - Toaster Strudel goes in the 5 toasters (90 min).
 - Raspberry goes in the 5 pans (120 min).
 - Kiwi goes in the 5 cutting boards upstairs (105 min).
 
 It only reads the screen (screenshots, Apple's built-in OCR, colour detection) and presses keys / clicks like a person. Nothing is injected into Roblox.
+
+How it works:
+
+- **Starting a machine:** after putting the food in, it turns the camera to face the machine's "CLICK …" sign and clicks the part that pulses green (lever, knob or knife).
+- **All machines busy:** it rolls and buys the food whose machine frees up first, then puts it in as soon as that machine frees.
+- **Wrong food in hand:** if another machine frees up clearly sooner, or the food has nowhere to go, it trashes the food.
+- **Money:** it only walks to the Collect pad when the balance (bottom left) is below 1 Qa.
 
 ## Running it
 
@@ -26,6 +33,7 @@ It only reads the screen (screenshots, Apple's built-in OCR, colour detection) a
 - **E key:** the bot only presses E on exactly "Pull Lever", "Buy Food" (correct food, and only when not holding food) or "Insert". It never presses E on "Finish Food" (that opens a Robux purchase) or on "Sandwich Info".
 - **Forbidden keys:** Enter, Return, Space and Escape are never sent.
 - **Forbidden click areas:** the right-side Robux / 2X Money buttons, the Trash button and the Roblox menu. Clicks there are refused.
+- **Trash (the one exception):** only clicked on its own "Trash" label, only while holding food, and only to drop food that has no use.
 - **Purchase windows:** if one ever appears, the only thing the bot will click is its **X**, found by image matching and well away from "Buy". If the X can't be found or the window won't close, all input stops and you get a notification.
 - **Focus:** keys only go to Roblox. If another app is in front, nothing is sent.
 
