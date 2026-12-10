@@ -31,24 +31,33 @@ class NoFreeMachine(Exception):
     """Holding food but no empty machine of that type could be found."""
 
 
-def _distinct(ready_ats: list[float], n: int) -> list[float]:
+def _distinct(ready_ats: list, n: int, now: float | None = None) -> list[float]:
     """Machine ready-times from several readings: one machine read in two views
-    agrees within ~1 s (two machines can be 8 s apart). A reading exactly an hour
-    short of another is that timer with its hour dropped ('44:27' for '1:44:27').
-    If more than ``n`` are left, the ones read only once go first (misreads)."""
-    ready_ats = [r for r in ready_ats if not any(abs(o - r - 3600) <= 3 for o in ready_ats)]
-    groups: list[list[float]] = []
-    for r in sorted(ready_ats):
-        if groups and r - groups[-1][-1] <= 3:
-            groups[-1].append(r)
+    agrees within ~1 s (two machines can be 8 s apart). Readings may be
+    ``(ready_at, suspect)``: a suspect one (a sign by the sandwich or its flag,
+    perhaps half hidden: '5:12' of '1:05:12') only counts when read twice.
+    A reading exactly an hour short of another is that timer with its hour
+    dropped ('44:27' for '1:44:27'). With ``now``: a timer about to run out
+    (< 5 min) must be read twice too. If more than ``n`` are left, the ones read
+    only once go first (misreads)."""
+    items = [r if isinstance(r, tuple) else (r, False) for r in ready_ats]
+    vals = [r for r, _ in items]
+    items = [(r, sus) for r, sus in items if not any(abs(o - r - 3600) <= 3 for o in vals)]
+    groups: list[list[tuple[float, bool]]] = []
+    for r, sus in sorted(items):
+        if groups and r - groups[-1][-1][0] <= 3:
+            groups[-1].append((r, sus))
         else:
-            groups.append([r])
+            groups.append([(r, sus)])
+    groups = [g for g in groups if len(g) > 1 or not g[0][1]]
+    if now is not None:
+        groups = [g for g in groups if len(g) > 1 or g[0][0] - now >= 300]
     if len(groups) > n:
         groups = sorted(groups, key=lambda g: -len(g))[:n]
-    return sorted(sum(g) / len(g) for g in groups)
+    return sorted(sum(r for r, _ in g) / len(g) for g in groups)
 
 
-def _merge_ground(view_signs: list, view_ts: list[float], mid0: float):
+def _merge_ground(view_signs: list, view_ts: list[float], mid0: float, width: float = 3024.0):
     """Toaster/pan readings from the straight-on Home view (first) and turned views.
 
     Straight on, toasters are left of the plate and pans right of it. Turning the
@@ -56,8 +65,9 @@ def _merge_ground(view_signs: list, view_ts: list[float], mid0: float):
     the plate (near) and a pan by the sandwich can land left of it: map each
     turned view back by the machines' own shift, measured on timers seen in both
     views (a view with fewer than two such matches is not used).
-    Returns ({machine: [ready_at, ...]}, {machine: most free signs in one view})."""
-    reads: dict[str, list[float]] = {"toaster": [], "pan": []}
+    Returns ({machine: [(ready_at, suspect), ...]}, {machine: most free signs in
+    one view}); suspect = straight on, the sign is by the sandwich or its flag."""
+    reads: dict[str, list] = {"toaster": [], "pan": []}
     frees = {"toaster": 0, "pan": 0}
     base = [(x, view_ts[0] + x.seconds) for x in view_signs[0] if x.seconds is not None]
     for i, signs in enumerate(view_signs):
@@ -75,7 +85,8 @@ def _merge_ground(view_signs: list, view_ts: list[float], mid0: float):
             if x.seconds is None:
                 in_view[m] += 1
             elif x.seconds <= FOOD_BY_MACHINE[m].cook_s + 5:
-                reads[m].append(view_ts[i] + x.seconds)
+                x0 = x.x - shift
+                reads[m].append((view_ts[i] + x.seconds, mid0 - 0.10 * width < x0 < mid0 + 0.14 * width))
         for m in in_view:
             frees[m] = max(frees[m], in_view[m])
     return reads, frees
@@ -712,12 +723,24 @@ class Game:
         h = max(sign.h, 0.02 * fr.H) if sign is not None else 0.03 * fr.H
         ref = (sign.cx, sign.cy) if sign is not None else (self.anchor[0] * fr.W, self.anchor[1] * fr.H)
 
+        texts = [b for b in fr.text if any(ch.isalnum() for ch in b.text)]
+
         def ok(p: V.Blob) -> bool:
             nx, ny = p.cx / fr.W, p.cy / fr.H
             if not (0.02 < nx < 0.88 and 0.12 < ny < 0.9) or self.inp.in_no_click(nx, ny):
                 return False
-            if sign is not None and sign.x0 - h <= p.cx <= sign.x1 + h and sign.y0 - h <= p.cy <= sign.y1 + h:
-                return False                     # the sign's own lettering
+            # timer digits change every second and can look like a pulse: a start
+            # part (lever, knob, knife) carries no text
+            if any(b.x0 - 0.3 * b.h <= p.cx <= b.x1 + 0.3 * b.h and b.y0 - 0.5 * b.h <= p.cy <= b.y1 + 0.5 * b.h
+                   for b in texts):
+                return False
+            if sign is not None:
+                if sign.x0 - h <= p.cx <= sign.x1 + h and sign.y0 - h <= p.cy <= sign.y1 + h:
+                    return False                 # the sign's own lettering
+                # a toaster's lever sits on top, above its sign; a pan's knob and a
+                # board's knife are in front of the machine, below the sign
+                if (p.cy >= sign.cy) if food.machine == "toaster" else (p.cy <= sign.y1):
+                    return False
             return abs(p.cx - ref[0]) <= 18 * h and abs(p.cy - ref[1]) <= 18 * h
 
         allc = [(p, "pulsing") for p in V.pulsing_parts(frames, self.cfg)]
@@ -767,6 +790,8 @@ class Game:
                 if gone >= 2:
                     log.info("%s timer hidden, but the '%s' sign is gone: started", food.name, food.start_sign)
                     return t_click + food.cook_s
+        if sign is not None and self._sign_still_there(f, food, sign):
+            return None                          # still says CLICK ...: not started, whatever else moved
         if part is not None:
             pad = 0.02 * f.H
             still = any(b.x0 - pad <= part.cx <= b.x1 + pad and b.y0 - pad <= part.cy <= b.y1 + pad
@@ -896,10 +921,10 @@ class Game:
         band = tuple(self.S["ground_timer_band"])
         c0 = V.find_collect(fr)
         reads, frees = _merge_ground([V.read_signs(v, band) for v in views], [v.ts for v in views],
-                                     c0.x if c0 else fr.W * 0.5)
+                                     c0.x if c0 else fr.W * 0.5, fr.W)
         now = time.time()
         for machine in ("toaster", "pan"):
-            ready = _distinct(reads[machine], self.sched.n)
+            ready = _distinct(reads[machine], self.sched.n, now)
             self.sched.observe(machine, [int(r - now) for r in ready if r > now], frees[machine], complete=True)
         self.scanned_at["ground"] = time.time()
         log.info("ground scan: %s", self.sched.summary())
@@ -926,7 +951,7 @@ class Game:
             self.rotate(1, ms=500)
         log.info("top scan read %d free sign(s) at most per view; timers: %s", frees, " ".join(reads))
         now = time.time()
-        timers = [int(r - now) for r in _distinct([t + s for t, s in seen], self.sched.n) if r > now]
+        timers = [int(r - now) for r in _distinct([t + s for t, s in seen], self.sched.n, now) if r > now]
         # boards never seen stay 'unknown' (None) -- never assumed free
         self.sched.observe("board", timers, frees, complete=True)
         self.scanned_at["top"] = time.time()

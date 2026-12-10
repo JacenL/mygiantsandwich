@@ -110,7 +110,23 @@ def test_merge_ground_maps_turned_views_back():
     # and the hidden toaster's free sign peeks out at 700 (-> 1400 straight on: a toaster)
     turned = [Sign(-300 + 700 - 700, 0, 1200, "20:00"), Sign(600, 0, 960, "16:00"), Sign(950, 0, 820, "13:40"),
               Sign(1900, 0, 580, "9:40"), Sign(700, 0, None, "INSE")]
-    reads, frees = _merge_ground([straight, turned], [0.0, 0.0], mid0)
-    assert sorted(reads["toaster"]) == [960, 960, 1200, 1200]
-    assert sorted(reads["pan"]) == [580, 580, 820, 820]
+    reads, frees = _merge_ground([straight, turned], [0.0, 0.0], mid0, 3024.0)
+    assert sorted(r for r, _ in reads["toaster"]) == [960, 960, 1200, 1200]
+    assert sorted(r for r, _ in reads["pan"]) == [580, 580, 820, 820]
+    assert all(sus for r, sus in reads["toaster"] if r == 960)       # by the sandwich straight on
+    assert not any(sus for r, sus in reads["pan"] if r == 580)
     assert frees == {"toaster": 1, "pan": 0}
+
+
+def test_distinct_needs_two_reads_for_a_timer_about_to_end():
+    from sandwich_bot.game import _distinct
+    now = 1000.0
+    assert _distinct([now + 94], 5, now) == []                      # '1:34' once: a partial read
+    assert _distinct([now + 94, now + 94.5], 5, now) == [now + 94.25]
+    assert _distinct([now + 3000], 5, now) == [now + 3000]          # long timers may be read once
+
+
+def test_distinct_suspect_reads_need_two():
+    from sandwich_bot.game import _distinct
+    reads = [(5000.0, True), (5000.5, True), (9000.0, True), (7000.0, False)]
+    assert _distinct(reads, 5, 0.0) == [5000.25, 7000.0]
