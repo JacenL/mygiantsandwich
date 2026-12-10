@@ -130,3 +130,30 @@ def test_distinct_suspect_reads_need_two():
     from sandwich_bot.game import _distinct
     reads = [(5000.0, True), (5000.5, True), (9000.0, True), (7000.0, False)]
     assert _distinct(reads, 5, 0.0) == [5000.25, 7000.0]
+
+
+def test_prune_debug_keeps_newest_stamped_frames(tmp_path):
+    from sandwich_bot.game import prune_debug
+    names = [f"20261209-2{i:05d}_start_pan.jpg" for i in range(10)] + ["latest_scan_ground.jpg", "run_bot.command"]
+    for n in names:
+        (tmp_path / n).write_text("x")
+    assert prune_debug(str(tmp_path), 3) == 7
+    left = sorted(p.name for p in tmp_path.iterdir())
+    assert left == sorted(names[7:10] + ["latest_scan_ground.jpg", "run_bot.command"])
+
+
+def test_full_scan_keeps_timers_of_machines_we_started(tmp_path):
+    p = str(tmp_path / "s.json")
+    s = Scheduler(p)
+    now = 10_000.0
+    s.started("toaster", now + 780, now)            # ours: hidden behind the tower later
+    s2 = Scheduler(p)                                # a restart remembers it
+    s2.observe("toaster", [4400, 4500, 4600, 4700], free_signs=0, now=now + 5, complete=True)
+    assert sorted(r for r in s2.slots["toaster"] if r is not None)[0] == now + 780
+    assert s2.unknown_count("toaster", now + 5) == 0
+    # a reading that matches it is not counted twice
+    s2.observe("toaster", [774, 4400, 4500], free_signs=0, now=now + 5, complete=True)
+    assert sum(1 for r in s2.slots["toaster"] if r is not None and abs(r - (now + 780)) < 30) == 1
+    # once it has finished it no longer fills a slot
+    s2.observe("toaster", [3000], free_signs=1, now=now + 900, complete=True)
+    assert now + 780 not in s2.slots["toaster"]

@@ -1,6 +1,5 @@
 """Probe 2: lever hold length and camera-rotation methods (prints view change)."""
 import os
-import subprocess
 import sys
 import time
 
@@ -113,7 +112,7 @@ def main():
         b = snap().img
         print(f"{name:36s} idle-noise={diff(a, a2):5.1f}  change={diff(a2, b):5.1f}")
     home()
-    subprocess.run(["open", "-a", "Terminal"], capture_output=True)
+    roblox.leave()
 
 
 if __name__ == "__main__":

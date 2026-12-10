@@ -2,7 +2,6 @@
 Saves debug/knob_frame.png and debug/knob_heat.jpg (no clicks are made)."""
 import logging
 import os
-import subprocess
 import sys
 import time
 
@@ -70,4 +69,4 @@ for gx, gy, d in heat:
         cv2.putText(vis, str(d), (int(gx * fr.W) + 12, int(gy * fr.H)), 0, 0.8, col, 2)
 cv2.imwrite(os.path.join(ROOT, "debug", "knob_heat.jpg"), cv2.resize(vis, (1512, 982)))
 print("hits:", sorted([h for h in heat if h[2] > 100], key=lambda h: -h[2])[:8])
-subprocess.run(["open", "-a", "Terminal"], capture_output=True)
+roblox.leave()

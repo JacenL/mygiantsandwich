@@ -27,6 +27,8 @@ How it works:
 - **Hotkeys:** **⌃ Control + ⌥ Option + P** pauses or resumes; **⌃ Control + ⌥ Option + Q** quits. (fn + F8 doesn't work on this Mac.)
 - **Auto-pause:** touching the keyboard or trackpad pauses the bot immediately. Type `r` + Return in its window when you're done.
 - **Alerts and logs:** you get a Mac notification when the bot pauses, stops, or needs help. Everything is also written to `logs/bot.log`.
+- **One Terminal window (the runner):** `tools/runner.py`, opened once with `debug/runner.command`, runs the bot and live checks on request: it takes a one-line job file in `debug/jobs/` (`bot --no-rescue`, `check <name>`, `probe <script> [args]`, `stop`). Only these run. Typing `r` / `p` / `q` + Return in its window controls the bot.
+- **Storage:** screenshots used to see the game stay in memory. Only the newest 40 debug images are kept in `debug/`.
 
 ## Safety rules (built in, covered by `tests/test_safety.py`)
 

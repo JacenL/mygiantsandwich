@@ -157,3 +157,59 @@ def test_trash_clicks_only_the_trash_label(g, frame):
     assert len(downs) == 1
     nx, ny = downs[0][1] / SCREEN[0], downs[0][2] / SCREEN[1]
     assert 0.43 <= nx <= 0.57 and 0.915 <= ny <= 0.985      # on the Trash button, nowhere else
+
+
+def test_runner_only_runs_known_jobs():
+    import importlib.util
+    import os
+    spec = importlib.util.spec_from_file_location(
+        "runner", os.path.join(os.path.dirname(__file__), "..", "tools", "runner.py"))
+    r = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(r)
+    assert r.parse("bot --no-rescue")[2] == "bot"
+    assert r.parse("check lever")[1][-1] == "lever"
+    assert r.parse("probe probe_center click")[2] == "probe"
+    for bad in ("rm -rf /", "probe ../evil", "probe runner", "bot ; ls", "bot $(id)", "check", "probe nosuch"):
+        assert isinstance(r.parse(bad), str), bad
+
+
+def test_home_skips_the_teleport_when_nothing_moved(g, frame):
+    feed(g, frame, "rasp_back_home")
+    g.guard = lambda fr=None: g.snap()
+    g._home_post = g.inp.last_post
+    g.home()
+    assert g.inp.posted == []                      # no Home click, no camera turn
+    clicks = []
+    g.inp.click_norm = lambda *a, **k: clicks.append(a)
+    g.inp.tap("w", 0.0)                            # something was sent since: the full Home runs
+    g.home()
+    assert clicks                                  # it clicked Home this time
+
+
+def test_quick_lever_check_matches_only_the_same_prompt(frame):
+    from sandwich_bot import vision as V
+    from sandwich_bot.capture import Frame
+    a = frame("rasp_home_label_raspberry")
+    p = V.find_prompt(a)
+    assert p and p.action == "Pull Lever"
+    sig = V.prompt_signature(a, p)
+    assert V.same_prompt(frame("rasp_home_label_raspberry"), p, sig)
+    # another prompt pasted exactly where the lever's was: only 'Pull Lever' may pass
+    for other, ok in (("finish_food_prompt", False), ("rasp_started_finish_food", False),
+                      ("kiwi_insert_prompt", False), ("strudel_home_label", True)):
+        b = frame(other)
+        q = V.find_prompt(b)
+        img = a.img.copy()
+        img[p.y - 90:p.y + 60, p.x - 60:p.x + 480] = b.img[q.y - 90:q.y + 60, q.x - 60:q.x + 480]
+        assert V.same_prompt(Frame(img), p, sig) is ok, other
+
+
+def test_press_e_quick_path_still_refuses_a_changed_prompt(g, frame):
+    feed(g, frame, "rasp_home_label_raspberry")
+    assert g.press_e("Pull Lever")                 # read properly, remembered
+    assert g._lever_sig is not None
+    assert g.press_e("Pull Lever", frame=frame("rasp_home_label_raspberry"))   # quick path
+    assert len(e_presses(g)) == 2
+    feed(g, frame, "finish_food_prompt")          # the screen changed: every fresh look shows it
+    assert not g.press_e("Pull Lever", frame=frame("finish_food_prompt"))      # read properly, refused
+    assert len(e_presses(g)) == 2 and g._lever_sig is None

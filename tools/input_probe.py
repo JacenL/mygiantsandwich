@@ -77,8 +77,7 @@ def main():
 
 
 def subprocess_open_terminal():
-    import subprocess
-    subprocess.run(["open", "-a", "Terminal"], capture_output=True)
+    roblox.leave()
 
 
 if __name__ == "__main__":

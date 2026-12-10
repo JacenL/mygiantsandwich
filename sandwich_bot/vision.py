@@ -79,6 +79,44 @@ def find_prompt(frame: Frame) -> Prompt | None:
     return Prompt(tm.classify_action(action_b.text), action_b.text, obj, ix, iy, score)
 
 
+def _panel(frame: Frame, p: Prompt) -> np.ndarray:
+    """The prompt panel's text shapes: bright, unsaturated pixels, softened so a
+    pixel or two of drift still matches. The panel is see-through, so the scene
+    behind it (the character pulling the lever) is left out this way."""
+    x0, y0 = max(0, p.x + 35), max(0, p.y - 75)
+    x1, y1 = min(frame.W, p.x + 470), min(frame.H, p.y + 50)
+    hsv = cv2.cvtColor(frame.img[y0:y1, x0:x1], cv2.COLOR_BGR2HSV)
+    m = ((hsv[..., 2] > 190) & (hsv[..., 1] < 60)).astype(np.float32)
+    return cv2.GaussianBlur(m, (0, 0), 2.0)
+
+
+def prompt_signature(frame: Frame, p: Prompt) -> np.ndarray:
+    """Text shapes of a prompt that was read, a little inset (see same_prompt)."""
+    return _panel(frame, p)[6:-6, 6:-6].copy()
+
+
+def same_prompt(frame: Frame, p: Prompt, sig: np.ndarray) -> bool:
+    """True only if the E icon is where ``p`` was and the panel's text shapes match
+    ``sig`` (from a prompt that was read). Anything different (other text, text
+    fading after a pull) -> False, and the caller reads the prompt properly."""
+    return same_prompt_detail(frame, p, sig)[0]
+
+
+def same_prompt_detail(frame: Frame, p: Prompt, sig: np.ndarray) -> tuple[bool, str]:
+    s = 24
+    x0, y0 = p.x - 32 - s, p.y - 32 - s
+    if x0 < 0 or y0 < 0 or p.x + 32 + s > frame.W or p.y + 32 + s > frame.H:
+        return False, "edge"
+    score, (cx, cy) = _match(_gray(frame.img[y0:p.y + 32 + s, x0:p.x + 32 + s]), _E_KEY)
+    if score < E_KEY_MIN or abs(x0 + cx - p.x) > 4 or abs(y0 + cy - p.y) > 4:
+        return False, f"key {score:.2f} at {x0 + cx - p.x:+d},{y0 + cy - p.y:+d}"
+    panel = _panel(frame, p)
+    if panel.shape[0] < sig.shape[0] or panel.shape[1] < sig.shape[1] or sig.sum() < 200:
+        return False, "no text"
+    best = float(cv2.matchTemplate(panel, sig, cv2.TM_CCOEFF_NORMED).max())
+    return best >= 0.85, f"text match {best:.2f}"
+
+
 def _whiteish(img: np.ndarray, b: TextBox) -> bool:
     """Prompt text is white/grey; machine signs are green, labels are coloured."""
     c = img[int(b.y0):int(b.y1), int(b.x0):int(b.x1)]
@@ -95,8 +133,13 @@ def _whiteish(img: np.ndarray, b: TextBox) -> bool:
 LABEL_ROI = (0.0, 0.05, 0.885, 0.62)   # wide: the label moves with the camera angle
 
 
-def read_label(frame: Frame, roi=None) -> tm.Label | None:
-    return tm.parse_label(frame.ocr(roi or LABEL_ROI))
+# at Home with the camera squared on the plate; read at half scale: same results
+# on every fixture label, ~90 ms instead of ~190 ms for the wide area
+ROLL_LABEL_ROI = (0.34, 0.12, 0.66, 0.40)
+
+
+def read_label(frame: Frame, roi=None, scale: float = 1.0) -> tm.Label | None:
+    return tm.parse_label(frame.ocr(roi or LABEL_ROI, scale=scale))
 
 
 # --------------------------------------------------------------- holding
@@ -367,8 +410,15 @@ def find_collect(frame: Frame) -> Collect | None:
 
 def read_balance(frame: Frame) -> float | None:
     """The player's money (bottom-left, e.g. '$32.58Qa')."""
-    vals = [tm.parse_money(b.text) for b in frame.ocr((0.0, 0.90, 0.25, 0.995)) if "$" in b.text]
-    vals = [v for v in vals if v]
+    vals = []
+    for b in frame.ocr((0.0, 0.90, 0.25, 0.995)):
+        if "$" not in b.text:
+            continue
+        v = tm.parse_money(b.text)
+        # past $1K the counter always shows a suffix ('$43.24Qa'): a bare '$43.24'
+        # means the suffix was not read (live: two needless collects), not $43
+        if v and (v >= 1000 or "." not in b.text):
+            vals.append(v)
     return max(vals) if vals else None
 
 

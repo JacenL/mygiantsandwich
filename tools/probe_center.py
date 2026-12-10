@@ -8,7 +8,6 @@ Saves (Roblox frames only, half size):
 """
 import logging
 import os
-import subprocess
 import sys
 import time
 
@@ -190,4 +189,4 @@ finally:
         g.home()
     except Exception as e:  # noqa: BLE001
         print("home failed:", e)
-    subprocess.run(["open", "-a", "Terminal"], capture_output=True)
+    roblox.leave()

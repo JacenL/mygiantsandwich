@@ -29,6 +29,9 @@ class Scheduler:
         self.spend: dict[str, float] = {}
         self.learned: dict = {}            # e.g. hover offsets per machine
         self.skip_until: dict[str, float] = {m: 0.0 for m in MACHINES}   # unknowns not trusted before this
+        # ready times of machines this bot started itself: exact, so a scan that
+        # cannot see the machine (behind the sandwich tower or the flag) keeps them
+        self.own: dict[str, list[float]] = {m: [] for m in MACHINES}
         self.load()
 
     # --------------------------------------------------------- persistence
@@ -47,12 +50,16 @@ class Scheduler:
         self.stats.update(d.get("stats", {}))
         self.spend = d.get("spend", {})
         self.learned = d.get("learned", {})
+        for m in MACHINES:
+            v = d.get("own", {}).get(m)
+            if isinstance(v, list):
+                self.own[m] = [float(x) for x in v][-self.n:]
 
     def save(self):
         tmp = self.path + ".tmp"
         with open(tmp, "w") as f:
             json.dump({"slots": self.slots, "stats": self.stats, "spend": self.spend,
-                       "learned": self.learned, "saved_at": time.time()}, f, indent=1)
+                       "learned": self.learned, "own": self.own, "saved_at": time.time()}, f, indent=1)
         os.replace(tmp, self.path)
 
     # -------------------------------------------------------------- queries
@@ -114,6 +121,7 @@ class Scheduler:
         else:  # inconsistent (we thought all were busy): replace the earliest
             i = min(range(len(s)), key=lambda i: s[i])
         s[i] = ready_at
+        self.own[machine] = ([r for r in self.own.get(machine, []) if r > now] + [ready_at])[-self.n:]
         self.save()
 
     def observe(self, machine: str, timers_s: list[int], free_signs: int, now: float | None = None,
@@ -129,6 +137,13 @@ class Scheduler:
         new: list[float | None] = [now + t for t in timers] + [now - self.margin] * frees
         if len(new) < self.n:
             if complete:
+                # every machine was in view -- except those hidden from it: keep the
+                # ones we started ourselves that the readings do not contradict
+                for r in sorted(r for r in self.own.get(machine, []) if r > now):
+                    if len(new) >= self.n:
+                        break
+                    if all(abs(r - x) > 20 for x in new if x is not None):
+                        new.append(r)
                 new += [None] * (self.n - len(new))
             else:
                 # keep previously known values we did not contradict

@@ -71,3 +71,11 @@ def test_classify_action_is_strict():
         assert tm.classify_action(t) is None, t
     assert tm.is_forbidden_action("Finish Food")
     assert tm.is_forbidden_action("Buy Robux and item")
+
+
+def test_short_name_with_a_stray_trailing_stroke():
+    from sandwich_bot import textmatch as tm
+    assert tm.match_food("Kiwil")[0] == "kiwi"
+    assert tm.match_food("Kiwi|")[0] == "kiwi"
+    for other in ("Kiwis", "Kiwila", "Lkiwi", "Kiw"):
+        assert tm.match_food(other)[0] is None, other

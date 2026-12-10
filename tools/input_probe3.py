@@ -1,6 +1,5 @@
 """Probe 3: frames around an E press at the lever (saved to debug/)."""
 import os
-import subprocess
 import sys
 import time
 
@@ -41,7 +40,7 @@ def main():
         while time.time() - t0 < 0.7 + dt:
             time.sleep(0.02)
         save(snap().img, f"{i + 2}_after_{dt}s")
-    subprocess.run(["open", "-a", "Terminal"], capture_output=True)
+    roblox.leave()
     print("saved frames")
 
 

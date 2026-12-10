@@ -1,5 +1,5 @@
 """Holding a raspberry at Home: what do the pan detectors see? (saves debug/probe_pans.jpg)"""
-import os, subprocess, sys, time
+import os, sys, time
 import cv2, numpy as np
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from sandwich_bot import config, roblox, vision as V
@@ -17,4 +17,4 @@ m = cv2.inRange(hsv, np.array(lo, np.uint8), np.array(hi, np.uint8))
 vis = fr.img.copy(); vis[m > 0] = (255, 0, 255)
 cv2.imwrite(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "debug", "probe_pans.jpg"),
             np.hstack([cv2.resize(fr.img, (1008, 655)), cv2.resize(vis, (1008, 655))]))
-subprocess.run(["open", "-a", "Terminal"], capture_output=True)
+roblox.leave()

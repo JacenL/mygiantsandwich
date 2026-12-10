@@ -36,9 +36,9 @@ def _setup():
     return cfg, ctl, inp, game
 
 
-def back_to_terminal():
-    """Switch back from fullscreen Roblox so the results can be read."""
-    subprocess.run(["open", "-a", "Terminal"], capture_output=True)
+def back_to_terminal():  # name kept: callers below
+    """Switch back from fullscreen Roblox to the app the user was in."""
+    roblox.leave()
 
 
 def beep():
@@ -53,8 +53,7 @@ def cmd_test():
     fr = snap()
     back_to_terminal()
     if not visible:
-        from AppKit import NSWorkspace
-        app = NSWorkspace.sharedWorkspace().frontmostApplication()
+        app = roblox.front_app()
         print("!! Roblox's game screen never appeared -- is Roblox open and in the game?")
         print("   frontmost app was:", app.localizedName() if app else None, "| roblox front:", roblox_front)
         print(f"   home-button orange={V._orange_frac(fr.crop((0.585, 0.050, 0.715, 0.098))):.2f} (need >0.6), "

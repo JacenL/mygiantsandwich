@@ -255,17 +255,28 @@ class Bot:
             # after a failed look, only timers actually read count for the held food
             t = self.sched.next_ready(food.machine, now, known_only=self.held_failures > 0)
             alt = self.sched.next_event(now, [f for f in foods if f.key != food.key], known_only=True)
-            if self.held_failures >= 3 or (alt and t - alt[0] > self.T["switch_margin_s"]):
+            # decide to trash only when the other machine is about to free: until
+            # then a hidden machine may turn up free (live: a strudel was trashed
+            # for a pan 43 min away, and once a minute before its toaster freed)
+            look = self.T["trash_lookahead_s"]
+            alt_soon = alt is not None and alt[0] - now <= look
+            if alt_soon and (self.held_failures >= 3 or t - alt[0] > self.T["switch_margin_s"]):
                 why = (f"no free {food.machine} found {self.held_failures} times" if self.held_failures >= 3 else
                        f"a {alt[1].machine} frees at {_hm(alt[0])}, the {food.machine} only at {_hm(t)}")
                 self._drop_held(why)
                 return
-            if t == float("inf"):
-                t = now + 60                     # no timer read for it at all: look again soon
-            if t > now:
-                log.info("holding %s; waiting for a free %s at %s (%s)", food.name, food.machine,
-                         time.strftime("%H:%M:%S", time.localtime(t)), self.sched.summary())
-                self.idle_until(t)
+            # wake for the first read timer, a recheck of machines we cannot see
+            # (one may be free), or the moment the trash question comes up
+            wake = self.sched.next_ready(food.machine, now) if self.held_failures else t
+            if alt is not None and alt[0] - look > now:
+                wake = min(wake, alt[0] - look)
+            if wake == float("inf"):
+                wake = now + 60                  # no timer read for it at all: look again soon
+            if wake > now:
+                log.info("holding %s; next look for a free %s at %s (%s)", food.name, food.machine,
+                         time.strftime("%H:%M:%S", time.localtime(wake)), self.sched.summary())
+                self.idle_until(wake)
+                return                           # decide again with fresh times
             self.trip({food.key})
             return
         wanted = self._wanted_keys(now)
@@ -333,7 +344,9 @@ class Bot:
                 except NoFreeMachine as e:
                     machine = str(e)
                     # holding food blocks everything else: look again soon
-                    recheck = 60 if self.holding else self.T["unknown_recheck_s"]
+                    # holding food: look again in a minute (a timer read a little early),
+                    # after that at the usual pace for machines hidden from view
+                    recheck = 60 if self.holding and not self.held_failures else self.T["unknown_recheck_s"]
                     if self.holding:
                         self.held_failures += 1
                     log.warning("no empty %s visible; rechecking in %ds", machine, recheck)
@@ -447,7 +460,11 @@ def main(argv=None):
     ap.add_argument("-v", "--verbose", action="store_true")
     args = ap.parse_args(argv)
     setup_logging(args.verbose)
-    sys.exit(Bot(args).run())
+    try:
+        sys.exit(Bot(args).run())
+    except KeyboardInterrupt:          # Control-C / the runner's 'stop': already cleaned up
+        log.info("stopped")
+        sys.exit(0)
 
 
 if __name__ == "__main__":

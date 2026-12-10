@@ -1,5 +1,5 @@
 """Start any loaded-but-unstarted ground machines (walk to the CLICK sign, click the part)."""
-import logging, os, subprocess, sys
+import logging, os, sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from sandwich_bot import config, roblox
 from sandwich_bot.capture import screen_points
@@ -23,4 +23,4 @@ for i in range(3):
         break
 g.home()
 print("machines:", g.sched.summary(), "| learned:", g.sched.learned)
-subprocess.run(["open", "-a", "Terminal"], capture_output=True)
+roblox.leave()

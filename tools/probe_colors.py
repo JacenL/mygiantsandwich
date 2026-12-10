@@ -1,5 +1,5 @@
 """Sample HSV of the live highlighted pans (holding a raspberry at the same spot)."""
-import os, subprocess, sys, time, json
+import os, sys, time
 import cv2, numpy as np
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from sandwich_bot import roblox
@@ -14,4 +14,4 @@ for name, (x, y) in {"pan1": (1020, 735), "pan2": (1680, 735), "pan3": (2190, 80
     out[name] = np.percentile(r, [10, 50, 90], axis=0).astype(int).tolist()
     print(name, "H", [q[0] for q in out[name]], "S", [q[1] for q in out[name]], "V", [q[2] for q in out[name]])
 cv2.imwrite(os.path.join(ROOT, "debug", "live_holding_rasp.png"), fr.img)
-subprocess.run(["open", "-a", "Terminal"], capture_output=True)
+roblox.leave()

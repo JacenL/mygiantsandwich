@@ -43,6 +43,9 @@ def match_food(text: str) -> tuple[str | None, float]:
         need = 0.86
     else:  # short names ('kiwi'): one wrong letter allowed, same length + first letter
         need = 0.75 if (len(t) == len(target) and t[:1] == target[:1]) else 0.95
+        # or the exact name plus one stray stroke OCR adds at the end ('Kiwil', 'Kiwi|')
+        if len(t) == len(target) + 1 and t.startswith(target) and t[-1] in "il1|!":
+            return best, 1.0
     return (best, best_r) if best_r >= need else (None, best_r)
 
 

@@ -80,15 +80,16 @@ DEFAULTS: dict = {
     "pulse_min_area_frac": 0.0004,       # ≈2.4k px (the toaster's lever bar is ≈7k)
     # ---------------------------------------------------------------- timing
     "timing": {
-        "lever_hold_s": 0.35,
-        "label_poll_s": 0.08,
-        "label_wait_s": 1.5,
+        "lever_hold_s": 0.15,         # live: 12/12 pulls registered (0.35 was needlessly long)
+        "label_poll_s": 0.0,          # each read already takes ~0.1 s
+        "label_wait_s": 3.0,          # 'Secret' reveals can take ~2 s to become readable
         "max_pulls": 300,
         "after_home_s": 1.0,
         "after_floor_s": 1.2,
         "ready_margin_s": 3,
         "lead_time_s": 45,
         "switch_margin_s": 120,       # drop the held food if another machine frees this much sooner
+        "trash_lookahead_s": 300,     # ...and only once that machine is this close to freeing
         "anti_afk_every_s": 480,
         "safety_check_every_s": 30,
         "unknown_recheck_s": 300,

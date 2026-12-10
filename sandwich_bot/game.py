@@ -22,6 +22,26 @@ from .scheduler import Scheduler
 
 log = logging.getLogger("bot.game")
 
+_STAMPED = __import__("re").compile(r"^\d{8}-\d{6}_[\w-]+\.jpg$")
+
+
+def prune_debug(debug_dir: str, keep: int) -> int:
+    """Delete all but the newest ``keep`` timestamped debug frames; returns how many went.
+    Only the bot's own '<date>-<time>_<tag>.jpg' files are touched."""
+    import os
+    try:
+        names = sorted(n for n in os.listdir(debug_dir) if _STAMPED.match(n))
+    except OSError:
+        return 0
+    gone = 0
+    for n in names[:max(0, len(names) - keep)]:
+        try:
+            os.remove(os.path.join(debug_dir, n))
+            gone += 1
+        except OSError:
+            pass
+    return gone
+
 
 class NeedRecovery(Exception):
     """Something unexpected: go Home / reconnect / rejoin, then retry."""
@@ -107,6 +127,8 @@ class Game:
         self.anchor = tuple(self.S["char_anchor"])
         self.private_failures = 0
         self.scanned_at: dict[str, float] = {}   # floor -> time of the last timer scan
+        self._home_post: float | None = None      # inputs' last_post when Home last finished
+        self._lever_sig = None                     # (Prompt, text pixels) of the last 'Pull Lever' read
         for k in [k for k in sched.learned if k.startswith("part_")]:
             sched.learned.pop(k)
         self.last_input_time = time.time()
@@ -141,6 +163,7 @@ class Game:
         cv2.imwrite(p, cv2.resize(img, (fr.W // 2, fr.H // 2)), [cv2.IMWRITE_JPEG_QUALITY, 70])
         if stamp:
             log.info("saved debug frame %s", p)
+            prune_debug(self.debug_dir, self.cfg.get("debug_keep", 40))
 
     # ---------------------------------------------------------------- safety
     def guard(self, fr: Frame | None = None) -> Frame:
@@ -193,9 +216,30 @@ class Game:
         notify("A Robux purchase window opened and was closed with its X. No purchase was made.")
 
     # ---------------------------------------------------------------- prompts
-    def press_e(self, expected: str, *, food: Food | None = None) -> bool:
-        """Press E only if the visible prompt is exactly the expected action."""
-        fr = self.snap()
+    def press_e(self, expected: str, *, food: Food | None = None, frame: Frame | None = None) -> bool:
+        """Press E only if the visible prompt is exactly the expected action.
+        ``frame``: a capture taken a moment ago (the roll's last label read) to
+        check instead of a new one; nothing was sent since it was taken."""
+        fr = frame if frame is not None else self.snap()
+        hold = self.T["lever_hold_s"] if expected == "Pull Lever" else 0.06
+        if expected == "Pull Lever" and self._lever_sig is not None:
+            # the same text as the 'Pull Lever' prompt read last time (no OCR needed).
+            # After a pull the game hides the prompt and fades it back in: give it a
+            # moment to settle before reading it the slow way
+            why = ""
+            for i in range(4):
+                if V.in_game(fr):
+                    same, why = V.same_prompt_detail(fr, *self._lever_sig)
+                    if same:
+                        self.inp.tap("e", hold_s=hold)
+                        self.last_input_time = time.time()
+                        return True
+                if i < 3:
+                    time.sleep(0.04)
+                    fr = self.snap()
+            if self.T.get("roll_trace"):
+                log.info("quick lever check failed: %s", why)
+        self._lever_sig = None
         if not V.in_game(fr):   # HUD dimmed/covered: check for a purchase window
             pw = V.purchase_window(fr)
             if pw is not None:
@@ -217,7 +261,8 @@ class Game:
             if food is None or got != food.key:
                 log.info("refused Buy: prompt object %r is not %s", p.obj, food.name if food else None)
                 return False
-        hold = self.T["lever_hold_s"] if expected == "Pull Lever" else 0.06
+        if expected == "Pull Lever":
+            self._lever_sig = (p, V.prompt_signature(fr, p))
         self.inp.tap("e", hold_s=hold)
         self.last_input_time = time.time()
         return True
@@ -231,6 +276,15 @@ class Game:
 
     def home(self) -> Frame:
         """Teleport to the lever; verified by the 'Pull Lever' prompt."""
+        if self._home_post is not None and self.inp.last_post == self._home_post:
+            # nothing sent since the last Home: still there if the prompt shows and
+            # the plate is centred (the user may have turned the camera while paused)
+            fr = self.guard()
+            p = V.find_prompt(fr)
+            x = self._plate_x(fr) if p and p.action == "Pull Lever" else None
+            if x is not None and abs(x - 0.5) <= 0.04:
+                return fr
+        self._home_post = None
         for attempt in range(4):
             self.ensure_focus()
             fr = self.guard()
@@ -249,7 +303,9 @@ class Game:
                 p = V.find_prompt(fr)
             if p and p.action == "Pull Lever":
                 # Home does not reset the camera: square it up on the sandwich
-                return self.align_camera()
+                fr = self.align_camera()
+                self._home_post = self.inp.last_post
+                return fr
             log.info("home: no Pull Lever prompt yet (attempt %d) %s", attempt + 1, p)
         raise NeedRecovery("Home did not reach the lever")
 
@@ -432,6 +488,12 @@ class Game:
         p = V.find_prompt(fr)
         if not (p and p.action == "Pull Lever"):
             fr = self.home()
+        else:
+            # at the lever, but a scan may have left the camera turned: square it up
+            # (the label is read near the plate, and buying walks straight ahead)
+            x = self._plate_x(fr)
+            if x is None or abs(x - 0.5) > 0.04:
+                fr = self.align_camera()
         # something good may already be waiting (left over from an earlier roll)
         lab = V.read_label(fr)
         if lab and lab.food in wanted and lab.confident:
@@ -441,11 +503,20 @@ class Game:
                 log.info("pedestal already has %s", lab.food)
                 return lab.food
         prev_name = lab.name if lab else None
+        # live (probe_roll): the old label vanishes during the reveal and the new one
+        # is readable ~0.6-1.0 s after the key is released; 'Secret' foods (all
+        # three targets) can take ~2 s. Read only around the plate, at half scale.
+        roi = V.ROLL_LABEL_ROI
+        last_fr = None          # latest capture: its prompt is checked before the next pull
         pulls = 0
+        t_roll = time.time()
         while pulls < max_pulls:
             if pulls and pulls % 20 == 0:
                 self.guard()
-            if not self.press_e("Pull Lever"):
+                last_fr = None
+            t_press = time.time()
+            if not self.press_e("Pull Lever", frame=last_fr):
+                last_fr = None
                 self.sleep(0.25)
                 fr = self.snap()
                 p = V.find_prompt(fr)
@@ -454,18 +525,29 @@ class Game:
                 continue
             pulls += 1
             self.sched.stats["pulls"] = self.sched.stats.get("pulls", 0) + 1
-            t0 = time.time()
+            t0 = time.time()                       # key released
             deadline = t0 + self.T["label_wait_s"]
             confirm = None
             seen = None
+            gone = False                           # the old label vanished: the reveal began
+            any_label = False
+            trace = []                             # what each read saw (logged when it matters)
+            t_pre = t_press
             while time.time() < deadline:
-                time.sleep(self.T["label_poll_s"])
-                lab = V.read_label(self.snap())
-                if lab is None:
-                    continue
+                if self.T["label_poll_s"]:
+                    time.sleep(self.T["label_poll_s"])
+                last_fr = self.snap()
+                lab = V.read_label(last_fr, roi, scale=0.5 if roi is V.ROLL_LABEL_ROI else 1.0)
                 age = time.time() - t0
-                # a label identical to the previous one this early is stale
-                if (lab.name == prev_name and age < 0.9) or age < 0.3:
+                trace.append(f"{age:.2f}:{(lab.name if lab else '-')[:8]}")
+                if lab is None:
+                    gone = gone or age >= 0.15
+                    continue
+                any_label = True
+                # what is read before the reveal is the previous label (or a misread of it)
+                if age < 0.45:
+                    continue
+                if not gone and (age < 0.7 or (lab.name == prev_name and age < 0.9)):
                     continue
                 seen = lab
                 if lab.food in wanted:
@@ -474,18 +556,34 @@ class Game:
                     if not lab.confident:
                         continue
                     if confirm == lab.food:
-                        log.info("rolled %s after %d pulls", lab.food, pulls)
+                        log.info("rolled %s after %d pulls (%.2f s/pull)", lab.food, pulls,
+                                 (time.time() - t_roll) / pulls)
                         self.sched.save()
                         return lab.food
                     confirm = lab.food
                     continue
-                if lab.food is None and lab.rarity and confirm is None:
+                if lab.rarity and confirm is None:
+                    # not wanted (any other food, or one of ours not wanted now): pull again
                     prev_name = lab.name
                     break
             else:
                 prev_name = seen.name if seen else None
+                if not any_label and roi is not V.LABEL_ROI:
+                    p_now = V.find_prompt(last_fr) if last_fr is not None else None
+                    log.info("no label near the plate (press %.2fs, prompt now %s, plate x %s | %s); "
+                             "reading the wide area for now", t0 - t_pre, p_now,
+                             f"{self._plate_x(last_fr):.3f}" if last_fr is not None and self._plate_x(last_fr) else None,
+                             " ".join(trace[:6] + ["..."] + trace[-3:]))
+                    roi = V.LABEL_ROI
+            if roi is V.LABEL_ROI and seen is not None and last_fr is not None:
+                x0, y0, x1, y1 = V.ROLL_LABEL_ROI      # the label is back in its usual place
+                if x0 + 0.04 < seen.cx / last_fr.W < x1 - 0.04 and y0 + 0.03 < seen.cy / last_fr.H < y1 - 0.03:
+                    roi = V.ROLL_LABEL_ROI
+            if self.T.get("roll_trace"):
+                log.info("pull %d: press %.2fs | %s", pulls, t0 - t_pre, " ".join(trace))
             if pulls % 10 == 0:
-                log.info("roll: %d pulls so far (last label %s)", pulls, seen)
+                log.info("roll: %d pulls so far, %.2f s/pull (last label %s)", pulls,
+                         (time.time() - t_roll) / pulls, seen)
         self.sched.save()
         log.warning("no wanted food after %d pulls", pulls)
         return None
@@ -944,6 +1042,8 @@ class Game:
             for s in V.read_signs(fr, (0, 0.12, 0.885, 0.85)):
                 if s.h < 0.010 * fr.H:
                     continue                     # tiny text: a far screen (e.g. the ground floor below)
+                if s.seconds is not None and not 0.06 * fr.W < s.x < 0.825 * fr.W:
+                    continue                     # cut off at the edge ('9:43' of '1:39:43'); a turn shows it whole
                 if s.seconds is None:
                     in_view += 1
                 elif s.seconds <= FOODS["kiwi"].cook_s + 5:     # '137:38' is a misread '1:37:38'

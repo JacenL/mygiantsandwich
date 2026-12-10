@@ -1,6 +1,5 @@
 """Probe 5: what does a Right/Left arrow press do (camera turn vs character move)?"""
 import os
-import subprocess
 import sys
 import time
 
@@ -49,7 +48,7 @@ def main():
     ims.append(describe("after LEFT x2", snap()))
     cv2.imwrite(os.path.join(ROOT, "debug", "probe5_sheet.jpg"),
                 np.vstack([np.hstack(ims[0:2]), np.hstack(ims[2:4])]), [cv2.IMWRITE_JPEG_QUALITY, 80])
-    subprocess.run(["open", "-a", "Terminal"], capture_output=True)
+    roblox.leave()
 
 
 if __name__ == "__main__":

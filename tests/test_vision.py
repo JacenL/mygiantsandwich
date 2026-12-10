@@ -142,6 +142,18 @@ def test_balance(frame):
     assert abs(V.read_balance(frame("collect_on_pad")) - 29.08e15) < 1e13
 
 
+@pytest.mark.parametrize("text,want", [("$42.86", None), ("$43.24Qa", 43.24e15), ("$500", 500.0)])
+def test_balance_without_suffix_is_unread(text, want):
+    from sandwich_bot.ocr import TextBox
+
+    class F:
+        def ocr(self, roi):
+            return [TextBox(text, 1.0, 10, 10, 50, 20)]
+
+    got = V.read_balance(F())
+    assert got == want if want is None else abs(got - want) < 1e10
+
+
 def _synthetic(vs_pulse: int, digit_on: bool):
     """Orange floor with: a pulsing green square, a static green square, and a
     'timer digit' square that is green or black depending on ``digit_on``."""
