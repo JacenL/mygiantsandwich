@@ -723,7 +723,8 @@ class Game:
         h = max(sign.h, 0.02 * fr.H) if sign is not None else 0.03 * fr.H
         ref = (sign.cx, sign.cy) if sign is not None else (self.anchor[0] * fr.W, self.anchor[1] * fr.H)
 
-        texts = [b for b in fr.text if any(ch.isalnum() for ch in b.text)]
+        # real text only (a timer, a sign): a plain bar can come back from OCR as 'I' or '1'
+        texts = [b for b in fr.text if sum(ch.isalnum() for ch in b.text) >= 3]
 
         def ok(p: V.Blob) -> bool:
             nx, ny = p.cx / fr.W, p.cy / fr.H
@@ -735,7 +736,8 @@ class Game:
                    for b in texts):
                 return False
             if sign is not None:
-                if sign.x0 - h <= p.cx <= sign.x1 + h and sign.y0 - h <= p.cy <= sign.y1 + h:
+                pad = min(h, 0.03 * fr.H)        # (a sign seen at an angle has a tall box)
+                if sign.x0 - pad <= p.cx <= sign.x1 + pad and sign.y0 - pad <= p.cy <= sign.y1 + pad:
                     return False                 # the sign's own lettering
                 # a toaster's lever sits on top, above its sign; a pan's knob and a
                 # board's knife are in front of the machine, below the sign
