@@ -13,6 +13,7 @@ import time
 
 from . import layout as L
 from . import roblox
+from . import status
 from . import textmatch as tm
 from . import vision as V
 from .capture import Frame, snap
@@ -20,6 +21,7 @@ from .config import FOOD_BY_MACHINE, FOODS, Food
 from .inputs import Controller, Inputs, NotFocused
 from .notify import notify
 from .scheduler import Scheduler
+from .status import machine_label
 
 log = logging.getLogger("bot.game")
 
@@ -251,6 +253,7 @@ class Game:
             raise NotFocused("not a Roblox screen: no dialog to close")
         self.sched.count("purchase_windows")
         self.save_debug(fr, "purchase_window")
+        status.activity("Closing a Robux purchase window (with its X)")
         for attempt in range(3):
             if pw is None:
                 notify("A Robux purchase window opened and was closed with its X. No purchase was made.")
@@ -420,6 +423,7 @@ class Game:
         in to the game's limit (I), tilt until the Collect label sits at its usual
         height (right-drag from open 3D view), square the yaw on the plate."""
         log.info("camera: standard view%s", f" ({why})" if why else "")
+        status.activity("Setting up the camera")
         self.inp.hold(["i"], L.ZOOM_IN_S)
         self.sleep(0.3)
         self._home_post = None
@@ -633,6 +637,8 @@ class Game:
     def roll(self, wanted: set[str], max_pulls: int | None = None) -> str | None:
         """Pull the lever until a wanted target sits on the pedestal."""
         max_pulls = max_pulls or self.T["max_pulls"]
+        names = " or ".join(FOODS[k].name for k in sorted(wanted, key=lambda k: FOODS[k].priority))
+        status.activity(f"Pulling the lever for {names}")
         fr = self.snap()
         p = V.find_prompt(fr)
         if not (p and p.action == "Pull Lever"):
@@ -709,6 +715,7 @@ class Game:
                         log.info("rolled %s after %d pulls (%.2f s/pull)", lab.food, pulls,
                                  (time.time() - t_roll) / pulls)
                         self.sched.save()
+                        status.event("rolled", food=lab.food, pulls=pulls)
                         return lab.food
                     confirm = lab.food
                     continue
@@ -768,6 +775,7 @@ class Game:
 
     def collect(self) -> bool:
         """Walk onto the green Collect pad behind the pedestal."""
+        status.activity("Collecting money")
         fr = self.snap()
         bal0 = V.read_balance(fr)
 
@@ -784,7 +792,11 @@ class Game:
         got = self.servo(locate, arrived, max_steps=12, search_rotations=0)
         if got is not None:
             self.sched.count("collects")
-            log.info("collected (balance %.4g -> %.4g)", bal0 or 0, V.read_balance(got) or 0)
+            bal = V.read_balance(got)
+            log.info("collected (balance %.4g -> %.4g)", bal0 or 0, bal or 0)
+            status.event("collected", before=bal0, after=bal)
+            if bal is not None:
+                status.STATUS.set(balance=bal)
             return True
         log.info("collect: balance did not go up (pad empty or not reached)")
         return False
@@ -805,12 +817,14 @@ class Game:
                 return False
             b = labels[0]
             log.warning("trashing the held food: %s", why)
+            status.activity("Throwing away the food in hand", detail=why)
             self.inp.click(*self.px_to_pts(fr, b.cx, b.cy), allow_masked=True)
             self.inp.move(self.inp.Wp * 0.5, self.inp.Hp * 0.85)
             for _ in range(5):
                 self.sleep(0.3)
                 if not V.holding_food(self.snap()):
                     self.sched.count("trashed")
+                    status.event("trashed", text=why)
                     return True
         return False
 
@@ -821,9 +835,11 @@ class Game:
         is mapped (deliver_row); otherwise the machine is found by sight."""
         if self.row_expected(food.machine) is not None:
             return self.deliver_row(food)
+        status.activity(f"Taking {food.name} to a free {machine_label(food.machine).lower()}")
         ready_at = self._deliver_by_sight(food)
         self.sched.started(food.machine, ready_at)
         self.sched.count("delivered", food=food.key)
+        status.event("delivered", food=food.key, machine=food.machine, k=None, ready_at=ready_at)
         log.info("started %s -> ready in %d min | %s", food.name, int((ready_at - time.time()) / 60),
                  self.sched.summary())
         return ready_at
@@ -926,6 +942,10 @@ class Game:
         machine's CLICK sign. Then click the part that pulses green (only a loaded,
         unstarted machine's part does), and confirm on the sign itself. The older
         hover search is the last resort."""
+        st = status.STATUS.fields
+        status.activity(f"Starting the {machine_label(food.machine).lower()}" if not st.get("target") else
+                        f"Starting {machine_label(st['target']['machine'], st['target']['k'])}",
+                        target=(st["target"]["machine"], st["target"]["k"]) if st.get("target") else None)
         sign = None
         fr = self.snap()
         for _ in range(5):                       # the sign can take a moment to change
@@ -1156,6 +1176,7 @@ class Game:
         key, _ = max(pend, key=lambda kb: kb[1].h)
         food = FOODS[key]
         log.warning("found a loaded but unstarted %s; starting it", food.machine)
+        status.activity(f"Starting a loaded {machine_label(food.machine).lower()}")
 
         def locate(f: Frame):
             ps = [b for k, b in V.click_signs(f) if k == key]
@@ -1290,6 +1311,7 @@ class Game:
         Machines not read keep what was known. None: the row is not mapped."""
         if self.row_expected(machine) is None:
             return None
+        status.activity(f"Checking the {machine_label(machine).lower()}s")
         if not self.to_hub(machine):
             log.info("%s row: camera not squared precisely (plate hidden?); read later", machine)
             self.rescan.add(machine)
@@ -1491,6 +1513,7 @@ class Game:
         ready_at. MachineBusy if it is running; falls back to finding a free
         machine by sight when the route does not end at its Insert prompt."""
         m = food.machine
+        status.activity(f"Taking {food.name} to {machine_label(m, k)}", target=(m, k))
         fr, p = self.go_to_machine(m, k)
         if p is not None and _is_finish(p):
             # running after all: read its timer (right ahead, close up) and move on
@@ -1532,6 +1555,7 @@ class Game:
         self.sched.set_machine(m, k, ready_at)
         self.pending[m].discard(k)
         self.sched.count("delivered", food=food.key)
+        status.event("delivered", food=food.key, machine=m, k=k, ready_at=ready_at)
         log.info("started %s in %s %d -> ready in %d min | %s", food.name, m, k + 1,
                  int((ready_at - time.time()) / 60), self.sched.summary())
         return ready_at
@@ -1547,10 +1571,12 @@ class Game:
             fails[f"{m}{k}"] = fails.get(f"{m}{k}", 0) + 1
             self.sched.save()
         log.info("%s %d: %s; finding a free one by sight", m, k + 1, why)
+        status.activity(f"Taking {food.name} to a free {machine_label(m).lower()}", detail=why)
         self.rescan.add(m)
         ready_at = self._deliver_by_sight(food)
         self.sched.set_machine(m, k, ready_at)
         self.sched.count("delivered", food=food.key)
+        status.event("delivered", food=food.key, machine=m, k=k, ready_at=ready_at)
         log.info("started %s -> ready in %d min | %s", food.name, int((ready_at - time.time()) / 60),
                  self.sched.summary())
         return ready_at
@@ -1571,6 +1597,7 @@ class Game:
                 if r is None or r - now < 120:
                     continue                    # free (no prompt without food) or about to be
                 log.info("idle: learning the route to %s %d (running, %d min left)", m, k + 1, (r - now) // 60)
+                status.activity(f"Learning the way to {machine_label(m, k)}", target=(m, k))
                 fr, p = self.go_to_machine(m, k)
                 if str(k) not in routes:
                     fails[f"{m}{k}"] = fails.get(f"{m}{k}", 0) + 1
@@ -1594,6 +1621,7 @@ class Game:
             self._pending_tries[(machine, k)] = tries + 1
             r = self._routes(machine).get(str(k))
             log.warning("%s %d is loaded but was never started; starting it", machine, k + 1)
+            status.activity(f"Starting {machine_label(machine, k)} (it was loaded)", target=(machine, k))
             if r and r.get("walk"):
                 self.go_to_machine(machine, k)
             else:
@@ -1614,6 +1642,7 @@ class Game:
             self.sched.set_machine(machine, k, ready_at)
             self.pending[machine].discard(k)
             self._pending_tries.pop((machine, k), None)
+            status.event("started", machine=machine, k=k, ready_at=ready_at)
             log.info("started pending %s %d -> ready in %d min", machine, k + 1,
                      int((ready_at - time.time()) / 60))
 
@@ -1642,6 +1671,7 @@ class Game:
         """Read toaster + pan timers from the Home view. Straight on, the sandwich
         tower hides one toaster's sign and the flag one pan's, and the paid buttons
         cover the last pan: look a little to each side too and merge the views."""
+        status.activity("Checking the toasters and pans")
         fr = self.home()
         self.save_debug(fr, "scan_ground", stamp=False)
         views = [fr]
@@ -1665,6 +1695,7 @@ class Game:
 
     def scan_top(self) -> None:
         """Go up, turn the camera a full circle, collect distinct board timers."""
+        status.activity("Checking the cutting boards upstairs")
         self.go_up()
         seen: list[tuple[float, int]] = []   # (time read, seconds) -> ready_at
         frees = 0   # most 'PLACE FOOD' signs visible in any single view (a safe lower bound)
@@ -1719,6 +1750,7 @@ class Game:
     def recover(self, why: str) -> None:
         """Get back to a known state: in game, at the lever."""
         log.warning("recovering: %s", why)
+        status.activity("Getting back into the game", detail=why)
         fr = self.snap()
         if not fr.roblox and roblox.is_running():
             roblox.focus()
@@ -1759,6 +1791,8 @@ class Game:
         use_public = private is None or self.private_failures >= 3
         url = roblox.deep_link_public(self.cfg["roblox"]["place_id"]) if use_public else private
         log.warning("rejoining (%s)", "PUBLIC server" if use_public else "private server")
+        status.activity("Rejoining " + ("a public server" if use_public else "your private server"))
+        status.event("rejoin", public=use_public)
         if roblox.is_running():
             roblox.quit_app()
         roblox.open_url(url)

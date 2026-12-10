@@ -32,6 +32,7 @@ class Scheduler:
         # ready times of machines this bot started itself: exact, so a scan that
         # cannot see the machine (behind the sandwich tower or the flag) keeps them
         self.own: dict[str, list[float]] = {m: [] for m in MACHINES}
+        self.on_save = None                # called after every save (the app's live status)
         self.load()
 
     # --------------------------------------------------------- persistence
@@ -61,6 +62,8 @@ class Scheduler:
             json.dump({"slots": self.slots, "stats": self.stats, "spend": self.spend,
                        "learned": self.learned, "own": self.own, "saved_at": time.time()}, f, indent=1)
         os.replace(tmp, self.path)
+        if self.on_save is not None:
+            self.on_save()
 
     # -------------------------------------------------------------- queries
     def free_count(self, machine: str, now: float | None = None) -> int:

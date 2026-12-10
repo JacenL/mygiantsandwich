@@ -18,9 +18,11 @@ import time
 import traceback
 
 from . import config, console, roblox
+from . import settings as app_settings
+from . import status
 from . import vision as V
 from .capture import screen_points, snap
-from .config import FOODS, ROOT
+from .config import DATA, FOODS
 from .game import Game, NeedRecovery, NoFreeMachine
 from .inputs import Controller, InputMonitor, Inputs, NotFocused, Paused, Stopped
 from .notify import notify
@@ -31,9 +33,9 @@ log = logging.getLogger("bot")
 
 
 def setup_logging(verbose: bool) -> None:
-    os.makedirs(os.path.join(ROOT, "logs"), exist_ok=True)
+    os.makedirs(os.path.join(DATA, "logs"), exist_ok=True)
     fmt = logging.Formatter("%(asctime)s %(levelname)-7s %(name)s: %(message)s", "%Y-%m-%d %H:%M:%S")
-    fh = logging.handlers.RotatingFileHandler(os.path.join(ROOT, "logs", "bot.log"),
+    fh = logging.handlers.RotatingFileHandler(os.path.join(DATA, "logs", "bot.log"),
                                               maxBytes=5_000_000, backupCount=5)
     fh.setFormatter(fmt)
     sh = logging.StreamHandler(sys.stdout)
@@ -45,6 +47,8 @@ def setup_logging(verbose: bool) -> None:
 
 
 class Bot:
+    status = status.STATUS          # live status for the Sandwicher app (a no-op otherwise)
+
     def __init__(self, args):
         self.args = args
         self.cfg = config.load()
@@ -54,14 +58,27 @@ class Bot:
         self.ctl.on_change = self._on_state
         self.inp = Inputs(self.ctl, screen_points(), self.cfg["screen"]["no_click"])
         self.inp.focus_check = roblox.frontmost_is_roblox
-        self.sched = Scheduler(os.path.join(ROOT, "state.json"), self.cfg["machines_per_type"],
+        self.sched = Scheduler(os.path.join(DATA, "state.json"), self.cfg["machines_per_type"],
                                self.T["ready_margin_s"])
         rc = self.cfg["rescue"]
+        if args.app:
+            # run by the Sandwicher app: its settings decide (Claude only when switched on there)
+            st = app_settings.load()
+            self.cfg["collect_below"] = st["collect_below"]
+            rescue_on = st["rescue"]["enabled"] and bool(self.env.get("ANTHROPIC_API_KEY"))
+        else:
+            rescue_on = rc["enabled"]
         self.rescue = Rescue(self.env.get("ANTHROPIC_API_KEY"), self.sched, rc["daily_cap_usd"],
-                             rc["enabled"] and not args.no_rescue)
+                             rescue_on and not args.no_rescue)
         self.game = Game(self.cfg, self.inp, self.ctl, self.sched, self.env, self.rescue,
-                         debug_dir=os.path.join(ROOT, "debug"))
-        self.monitor = InputMonitor(self.ctl, self.inp, auto_pause=not args.no_auto_pause)
+                         debug_dir=os.path.join(DATA, "debug"))
+        # with the app, its hotkeys (handled there) are not 'touching the keyboard'
+        ignore = _app_hotkeys() if args.app else []
+        self.monitor = InputMonitor(self.ctl, self.inp, auto_pause=not args.no_auto_pause,
+                                    own_hotkeys=not args.app, ignore=ignore)
+        if args.app:
+            self.monitor.touch_reason = "you used the mouse or keyboard"
+        self.status.bind(self.sched, self.game)
         self.failures = 0
         self.held_failures = 0          # times the held food's machine was not found free
         self.started_up = False
@@ -83,6 +100,15 @@ class Bot:
             self.held_failures = 0
 
     def _on_state(self, msg: str):
+        if self.args.app:
+            # the app shows pauses and stops itself (window, overlay, notifications)
+            if msg.startswith("paused"):
+                self.status.set(state="paused", pause_reason=self.ctl.reason)
+            elif msg == "resumed":
+                self.status.set(state="running" if self.started_up else "starting", pause_reason="")
+            elif msg.startswith("stopped"):
+                self.status.set(state="stopping")
+            return
         notify(f"Bot {msg}")
 
     def preflight(self) -> bool:
@@ -91,15 +117,23 @@ class Bot:
         if not self.monitor.ok.is_set():
             print("\n!! Could not watch the keyboard/trackpad (needed for F8/F9 and auto-pause).\n"
                   "   System Settings > Privacy & Security > Input Monitoring: enable Terminal, then restart Terminal.\n")
+            self.status.event("error", code="input_monitoring",
+                              text="Sandwicher can't watch the keyboard and trackpad. Allow Input Monitoring "
+                                   "in System Settings, then quit and reopen Sandwicher.")
             if not self.args.no_monitor_ok:
                 return False
         if not roblox.is_running():
             log.info("Roblox is not running; it will be launched")
+            self.status.activity("Opening Roblox")
         else:
+            self.status.activity("Switching to Roblox")
             roblox.focus()
         fr = snap()
         if roblox.frontmost_is_roblox() and fr.img.std() < 3:
             print("!! Screen capture returned a blank image. Grant Screen Recording to Terminal.")
+            self.status.event("error", code="screen_recording",
+                              text="Sandwicher can't see the screen. Allow Screen Recording in System Settings, "
+                                   "then quit and reopen Sandwicher.")
             return False
         return True
 
@@ -180,6 +214,7 @@ class Bot:
         if key is None:
             raise NeedRecovery("lever produced no wanted food")
         food = FOODS[key]
+        self.status.activity(f"Buying {food.name}")
         if not g.buy(food):
             raise NeedRecovery(f"could not buy {food.name}")
         self.holding = key
@@ -188,6 +223,8 @@ class Bot:
         # reading proves nothing: the best of three must be low
         reads = [b for b in (V.read_balance(g.snap()) for _ in range(3)) if b is not None]
         bal = max(reads) if reads else None
+        if bal is not None:
+            self.status.set(balance=bal)
         if bal is not None and bal < self.cfg["collect_below"]:
             log.info("balance looks low (%s): collecting", ", ".join(f"{b:.4g}" for b in reads))
             g.collect()
@@ -232,15 +269,20 @@ class Bot:
     # ---------------------------------------------------------------- loop
     def step(self):
         if not self.started_up:
+            self.status.activity("Getting ready")
             self.game.ensure_focus()
             fr = self.game.snap()
             if not V.in_game(fr):
+                self.status.activity("Joining the game")
                 self.game.recover("startup: not in game")
+            self.status.activity("Setting up the camera")
             self.game.normalize_camera("startup")
             if not self.args.skip_scan:
                 self.game.scan_ground()
                 self.game.scan_top()
             self.started_up = True
+            if not self.ctl.paused.is_set():
+                self.status.set(state="running")
             log.info("startup complete: %s", self.sched.summary())
         # a machine loaded but never started earns nothing: start it first. Rows are
         # walked to with the camera squared on the plate, which held food hides:
@@ -293,6 +335,10 @@ class Bot:
                     return                       # time to spare: a row was read again first
                 log.info("holding %s; next look for a free %s at %s (%s)", food.name, food.machine,
                          time.strftime("%H:%M:%S", time.localtime(wake)), self.sched.summary())
+                nm = self.sched.next_machine(food.machine, now)
+                self.status.activity(f"Holding {food.name} until a {status.MACHINE_NAME[food.machine].lower()} "
+                                     f"is free", wait_until=wake,
+                                     target=(food.machine, nm[0]) if nm and food.machine != "board" else None)
                 self.idle_until(wake)
                 return                           # decide again with fresh times
             self.trip({food.key})
@@ -306,6 +352,7 @@ class Bot:
         if nxt is None:
             if self.args.once:
                 raise Stopped("--once: nothing left to do")
+            self.status.activity("Waiting for a machine to free up", wait_until=now + 60)
             self.idle_until(now + 60)
             return
         # every machine is busy: with time to spare, learn a missing route first
@@ -317,6 +364,8 @@ class Bot:
         # (the roll takes a while anyway)
         log.info("all machines busy; a %s frees first, at %s: fetching %s now (%s)", food.machine,
                  time.strftime("%H:%M:%S", time.localtime(wake)), food.name, self.sched.summary())
+        self.status.activity(f"Every machine is cooking: getting {food.name} ready for the next "
+                             f"{status.MACHINE_NAME[food.machine].lower()}", wait_until=wake)
         self.trip({food.key}, deliver=False)
 
     def _recheck_a_row(self, now: float) -> bool:
@@ -343,12 +392,16 @@ class Bot:
         self.holding = None
 
     def run(self):
+        if self.args.app:
+            console.start(self.ctl, source="Sandwicher", on_status=self.status.emit)
         if not self.preflight():
+            self.status.set(state="stopped")
             return 2
         caf = subprocess.Popen(["caffeinate", "-dimsu", "-w", str(os.getpid())])
-        console.start(self.ctl)
-        print("\nRunning. " + console.HELP + "\n(also: Control+Option+P pause/resume, Control+Option+Q quit)\n")
-        notify("Sandwich bot started. Touching the trackpad pauses it; resume with Control+Option+P or the Sandwich Bot window.", sound=False)
+        if not self.args.app:
+            console.start(self.ctl)
+            print("\nRunning. " + console.HELP + "\n(also: Control+Option+P pause/resume, Control+Option+Q quit)\n")
+            notify("Sandwich bot started. Touching the trackpad pauses it; resume with Control+Option+P.", sound=False)
         if self.args.dry_run:
             try:
                 self.game.ensure_focus()
@@ -361,6 +414,8 @@ class Bot:
             return 0
         try:
             while True:
+                if roblox.screen_locked() and not self._wait_unlocked():
+                    break
                 try:
                     self.step()
                     self.failures = 0
@@ -399,7 +454,10 @@ class Bot:
             caf.terminate()
             self.sched.save()
             log.info("final stats: %s", self.sched.stats)
-            notify(f"Sandwich bot stopped: {self.ctl.reason or 'exit'}")
+            if self.args.app:
+                self.status.set(state="stopped", activity="Stopped", target=None, wait_until=None)
+            else:
+                notify(f"Sandwich bot stopped: {self.ctl.reason or 'exit'}")
         return 0
 
     def _wait_while_paused(self) -> bool:
@@ -409,11 +467,30 @@ class Bot:
             time.sleep(0.3)
         if self.ctl.stopped.is_set():
             return False
+        self.status.activity("Switching back to Roblox")
         roblox.focus()                      # back to Roblox's fullscreen space
         self.game.last_input_time = time.time()
         # the user may have scrolled or dragged the camera meanwhile: the next Home
         # checks the view and puts it back to the standard one
         self.game.invalidate_home()
+        return True
+
+    def _wait_unlocked(self) -> bool:
+        """The Mac is locked: nothing can be seen or pressed, and 'recovering' would
+        only quit and rejoin Roblox for nothing. Wait for the unlock, then carry on
+        where it left off. False if the bot was stopped meanwhile."""
+        self.inp.release_all()
+        log.warning("the Mac is locked: waiting until it is unlocked")
+        self.status.activity("Waiting for the Mac to be unlocked")
+        while roblox.screen_locked():
+            if self.ctl.stopped.is_set():
+                return False
+            time.sleep(2)
+        log.info("unlocked: back to Roblox")
+        time.sleep(1.5)
+        roblox.focus()
+        self.game.last_input_time = time.time()
+        self.game.invalidate_home()          # the camera may have been moved meanwhile
         return True
 
     def _safe_recover(self, why: str):
@@ -426,9 +503,13 @@ class Bot:
             pass
 
     def _recover(self, why: str):
+        if roblox.screen_locked():
+            return                          # the main loop waits for the unlock
         self.failures += 1
         self.sched.count("failures")
         self.inp.release_all()
+        self.status.activity("Getting back on track", detail=why)
+        self.status.event("recover", text=why)
         try:
             if self.failures >= 3 and self.rescue.available:
                 fr = self.game.snap()
@@ -480,6 +561,13 @@ class Bot:
             notify("STOPPED: the bot could not recover by itself. Please check Roblox.")
 
 
+def _app_hotkeys() -> list[tuple[int, int]]:
+    """The app's hotkeys as (key code, modifier flags): handled by the app."""
+    from . import keys
+    st = app_settings.load()
+    return [(hk["code"], keys.flags_of(hk["mods"])) for hk in st["hotkeys"].values()]
+
+
 def _hm(t: float) -> str:
     return "an unknown time" if t == float("inf") else time.strftime("%H:%M:%S", time.localtime(t))
 
@@ -494,7 +582,13 @@ def main(argv=None):
     ap.add_argument("--no-auto-pause", action="store_true", help="only F8/F9 pause/stop")
     ap.add_argument("--no-monitor-ok", action="store_true", help="run even if the input monitor cannot start")
     ap.add_argument("-v", "--verbose", action="store_true")
+    ap.add_argument("--app", action="store_true", help="run by the Sandwicher app (status pipe, its settings)")
     args = ap.parse_args(argv)
+    if args.app:
+        try:
+            sys.stdout.reconfigure(line_buffering=True)
+        except (AttributeError, ValueError):
+            pass
     setup_logging(args.verbose)
     try:
         sys.exit(Bot(args).run())

@@ -72,7 +72,7 @@ class Controller:
     def stop(self, why: str):
         self.reason = why
         self.stopped.set()
-        log.error("STOPPED: %s", why)
+        log.warning("STOPPED: %s", why)
         if self.on_change:
             self.on_change(f"stopped: {why}")
 
@@ -271,17 +271,25 @@ class InputMonitor(threading.Thread):
         | Quartz.CGEventMaskBit(Quartz.kCGEventLeftMouseDragged)
     )
 
-    def __init__(self, controller: Controller, inputs: Inputs, auto_pause: bool = True):
+    def __init__(self, controller: Controller, inputs: Inputs, auto_pause: bool = True,
+                 own_hotkeys: bool = True, ignore=()):
+        """``own_hotkeys``: F8/F9 and Control+Option+P/Q work (off when the
+        Sandwicher app owns the hotkeys). ``ignore``: (key code, modifier flags)
+        presses that never count as the user touching the keyboard -- the app's
+        own hotkeys, which it handles itself."""
         super().__init__(daemon=True, name="input-monitor")
         self.ctl = controller
         self.inputs = inputs
         self.auto_pause = auto_pause
+        self.own_hotkeys = own_hotkeys
+        self.ignore = {(int(c), int(f)) for c, f in ignore}
         self.ok = threading.Event()
         self.failed = threading.Event()
         self.untagged_seen = 0
         self.recent_keys: list[tuple[int, int]] = []   # (keycode, flags) of real key presses
         self._last_toggle = 0.0
         self._tap = None
+        self.touch_reason = "you touched the keyboard/trackpad (resume: Control+Option+P, or type r + Return)"
 
     def _cb(self, proxy, etype, event, refcon):
         try:
@@ -297,13 +305,18 @@ class InputMonitor(threading.Thread):
                 self.recent_keys.append((int(code), int(flags)))
                 del self.recent_keys[:-20]
                 now = time.time()
+                mods = flags & (Quartz.kCGEventFlagMaskControl | Quartz.kCGEventFlagMaskAlternate
+                                | Quartz.kCGEventFlagMaskShift | Quartz.kCGEventFlagMaskCommand)
+                if (int(code), int(mods)) in self.ignore:
+                    return event                  # the app's hotkey: it pauses/stops us itself
                 ctrl_opt = (flags & Quartz.kCGEventFlagMaskControl) and (flags & Quartz.kCGEventFlagMaskAlternate)
                 # quit: F9, or Control+Option+Q
-                if code == F9 or (ctrl_opt and code == KEY_Q):
+                if self.own_hotkeys and (code == F9 or (ctrl_opt and code == KEY_Q)):
                     self.ctl.stop("quit hotkey pressed")
                     return event
                 # pause/resume: F8, or Control+Option+P
-                if (code == F8 or (ctrl_opt and code == KEY_P)) and now - self._last_toggle > 0.4:
+                if self.own_hotkeys and (code == F8 or (ctrl_opt and code == KEY_P)) \
+                        and now - self._last_toggle > 0.4:
                     self._last_toggle = now
                     if self.ctl.paused.is_set():
                         self.ctl.resume()
@@ -315,7 +328,7 @@ class InputMonitor(threading.Thread):
             if self.auto_pause and not self.ctl.paused.is_set():
                 # ignore untagged events within 40 ms of our own posts (OS echoes)
                 if time.time() - self.inputs.last_post > 0.04:
-                    self.ctl.pause("you touched the keyboard/trackpad (resume: Control+Option+P or the Sandwich Bot window)")
+                    self.ctl.pause(self.touch_reason)
         except Exception:  # never let the callback throw into the OS
             log.exception("input monitor callback error")
         return event

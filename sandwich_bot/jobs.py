@@ -1,7 +1,7 @@
 """Run the bot and live checks as child processes, one at a time.
 
-Used by the control panel (``python -m sandwich_bot.panel``) and by
-``tools/runner.py``. Both run inside one Terminal window, so the children get
+Used by ``tools/runner.py`` (developer live checks). It runs inside one
+Terminal window, so the children get
 Terminal's macOS permissions (Accessibility, Screen Recording, Input
 Monitoring) without opening new windows. A one-line job file dropped in
 ``debug/jobs/`` also starts work; only these run:
@@ -163,7 +163,7 @@ def already_running() -> bool:
             return False
         os.kill(pid, 0)
         r = subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True)
-        return "runner.py" in r.stdout or "sandwich_bot.panel" in r.stdout
+        return "runner.py" in r.stdout
     except (OSError, ValueError):
         return False
 

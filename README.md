@@ -1,102 +1,109 @@
-# My Giant Sandwich bot (macOS)
+<p align="center"><img src="packaging/icon.png" width="128" alt="Sandwicher icon"></p>
 
-Keeps all 15 machines cooking in the Roblox game *My Giant Sandwich*:
+# Sandwicher
 
-- Toaster Strudel goes in the 5 toasters (90 min).
-- Raspberry goes in the 5 pans (120 min).
-- Kiwi goes in the 5 cutting boards upstairs (105 min).
+**A macOS app that plays the Roblox game *My Giant Sandwich* for you.** It keeps all 15 machines cooking:
 
-It only reads the screen (screenshots, Apple's built-in OCR, colour detection) and presses keys / clicks like a person. Nothing is injected into Roblox.
+- Toaster Strudel in the 5 toasters (90 min).
+- Raspberry in the 5 pans (120 min).
+- Kiwi in the 5 cutting boards upstairs (105 min).
 
-How it works:
+It only looks at the screen (screenshots kept in memory, Apple's built-in text recognition, colour detection) and presses keys and clicks like a player. Nothing is injected into Roblox.
+
+## Download and install
+
+1. Download **Sandwicher-1.0.0.dmg** from the [latest release](https://github.com/JacenL/mygiantsandwich/releases/latest).
+2. Open it and drag **Sandwicher** into **Applications**.
+3. Open Sandwicher. The first time, macOS says it can't verify the app (it is not from the App Store). Go to **System Settings → Privacy & Security**, scroll down and click **Open Anyway**.
+4. Follow the setup window: allow **Screen Recording**, **Accessibility** and **Input Monitoring**, then press **Relaunch**.
+5. Open Roblox, join *My Giant Sandwich* (your private server is best), stand on your plot and press **Start**.
+
+**Requirements:** a Mac with Apple silicon, macOS 15 Sequoia or newer, and Roblox. Sandwicher was calibrated on a 14-inch MacBook Pro screen; screens with a similar shape work best.
+
+## Using it
+
+- **Start, pause, stop:**
+  - In the app: the big button on the dashboard.
+  - Anywhere, even inside full-screen Roblox: the hotkeys **⌃⌥P** (start / pause / resume) and **⌃⌥Q** (stop). You can change them in Settings.
+  - A short hands-off countdown runs before the bot starts or resumes.
+- **Taking over:** touching the mouse or keyboard pauses the bot at once (you can turn this off in Settings).
+- **In-game overlay:** while the bot runs, a small panel sits at the right edge of the game. It shows:
+  - the status and running time;
+  - what the bot is doing and what it is holding;
+  - every machine's state;
+  - Pause and Stop buttons.
+
+  Drag it by its title, or shrink it to a slim bar. The bot can never see or click it.
+- **Dashboard:** the session's running time, deliveries and lever pulls, the next machine to free up, and a live board of all 15 machines.
+- **Machines, Activity, Settings:** every machine in detail; a timeline and the full log; hotkeys, overlay, private server link, money collection, notifications, auto-restart and optional Claude help.
+- **User guide:** everything in detail, one click away (**⌘?**).
+- **Your data:** timers, settings and logs live in `~/Library/Application Support/Sandwicher`.
+
+## How it works
 
 - **Standard camera:** at startup, after a pause and whenever the view looks different, it resets the camera:
   - zoom all the way in with I (the game stops at a fixed distance);
   - tilt with a mouse drag until the plate's Collect label is at its usual height;
   - square the yaw on the plate to under a degree with small drags.
-  Every screen position the bot uses is measured in this view (`sandwich_bot/layout.py`).
+
+  Every screen position the bot uses is measured in this view (`sandwich_bot/layout.py`). If Roblox is in a window, the bot switches it to full screen.
 - **Each machine tracked:** toasters and pans are numbered 1–5 along their row.
   - The bot reads a whole row in one look from a fixed spot beside the sandwich (left for toasters, right for pans) and keeps each machine's timer.
   - It only looks again when something is uncertain, or every 20 minutes while idle.
   - A machine that was loaded but never started ("CLICK …") is started first.
-- **Routes:** each machine's route is: the fixed spot, a turn, then a timed walk.
+- **Routes:** each machine's route is the fixed spot, a turn, then a timed walk.
   - Routes are learned while idle by walking to a running machine until its prompt shows. "Finish Food" is never pressed.
   - Without a route (or if one fails), the bot finds a free machine by its green glow and re-reads the row afterwards.
-- **Starting a machine:** after putting the food in, it clicks the part that pulses green (lever, knob or knife), stepping back if it is too close to see it, and confirms the timer.
-- **Boards (upstairs):** still found by turning round and by their glow.
+- **Starting a machine:** after putting the food in, it clicks the part that pulses green (lever, knob or knife). It steps back if it is too close to see the part, then confirms the timer.
+- **Boards (upstairs):** found by turning round and by their glow.
 - **All machines busy:** it rolls and buys the food whose machine frees up first, then puts it in as soon as that machine frees.
 - **Wrong food in hand:** if another machine frees up clearly sooner, or the food has nowhere to go, it trashes the food.
-- **Money:** it only walks to the Collect pad when the balance (bottom left) is below 1 Qa.
-
-## Running it
-
-**Easiest: double-click `Sandwich Bot.command`.** A small *Sandwich Bot* window opens. Its Terminal window hides itself in the Dock and must stay open, because the bot uses Terminal's permissions.
-
-- **Start:** after a 3-second hands-off countdown, it switches to Roblox (fullscreen) and runs.
-- **Pause / Resume, Stop:** buttons in the window. Resume also counts down first.
-- **Start/stop hotkey:** default **⌃ Control + ⌥ Option + B**. Click *Change…* and press any combination with Control or Option (or an F-key). It works from anywhere, including inside Roblox.
-- **Machines and deliveries:** the window shows each machine's time left (`FREE`, or `?` when hidden from view), what is being held, and deliveries.
-
-From a terminal instead:
-
-```zsh
-./run.sh              # normal run (leave the Mac awake, unlocked, plugged in, Roblox fullscreen)
-./run.sh --dry-run    # 100 lever pulls without buying anything; checks food recognition
-./run.sh --once       # deliver one of each food, then exit
-```
-
-- **Pause, resume or quit:** in the bot's Terminal window, type **`p`**, **`r`** or **`q`** and press Return.
-- **Hotkeys:** **⌃ Control + ⌥ Option + P** pauses or resumes; **⌃ Control + ⌥ Option + Q** quits. (fn + F8 doesn't work on this Mac.)
-- **Auto-pause:** touching the keyboard or trackpad pauses the bot immediately. Type `r` + Return in its window when you're done.
-- **Alerts and logs:** you get a Mac notification when the bot pauses, stops, or needs help. Everything is also written to `logs/bot.log`.
-- **Job files (for live checks):** the window, or the plain `tools/runner.py`, also runs one-line job files dropped in `debug/jobs/` (`bot --no-rescue`, `check <name>`, `probe <script> [args]`, `stop`). Only these run, and no new Terminal window opens.
-- **Storage:** screenshots used to see the game stay in memory. Only the newest 40 debug images are kept in `debug/`.
+- **Money:** it only walks to the Collect pad when the balance is below the amount set in Settings (1 Qa by default).
 
 ## Safety rules (built in, covered by `tests/test_safety.py`)
 
-- **E key:** the bot only presses E on exactly "Pull Lever", "Buy Food" (correct food, and only when not holding food) or "Insert". It never presses E on "Finish Food" (that opens a Robux purchase) or on "Sandwich Info".
-- **Forbidden keys:** Enter, Return, Space and Escape are never sent.
+- **E key:** pressed only on exactly "Pull Lever", "Buy Food" (correct food, and only when not holding food) or "Insert". Never on "Finish Food" (that opens a Robux purchase) or "Sandwich Info".
+- **Forbidden keys:** Enter, Return, Space and Escape are never sent, and neither is any modifier.
 - **Forbidden click areas:** the right-side Robux / 2X Money buttons, the Trash button and the Roblox menu. Clicks there are refused.
 - **Trash (the one exception):** only clicked on its own "Trash" label, only while holding food, and only to drop food that has no use.
-- **Purchase windows:** if one ever appears, the only thing the bot will click is its **X**, found by image matching and well away from "Buy". If the X can't be found or the window won't close, all input stops and you get a notification.
+- **Purchase windows:** if one ever appears, the only thing the bot clicks is its **X**, found by image matching and well away from "Buy". If the X can't be found or the window won't close, all input stops and you get a notification.
 - **Focus:** keys only go to Roblox. If another app is in front, nothing is sent.
 - **Other apps' screens:** a capture taken while another app (or a system alert) was in front is never read for dialogs, never clicked on and never saved.
 - **Prompt panels:** Roblox lets a click trigger a prompt, so the bot never clicks on a prompt panel (a running machine's "Finish Food" would open a purchase).
 - **Insert:** pressed only where the machine glows for the food in hand. Roblox shows "Insert" at every empty machine, even ones that cannot take that food.
-
-## One-time setup (already done unless noted)
-
-1. **Python packages:** `python3 -m venv .venv && .venv/bin/pip install numpy opencv-python mss pyobjc-framework-Quartz pyobjc-framework-Vision pyobjc-framework-Cocoa anthropic pytest`
-2. **`.env` file:** must contain `ANTHROPIC_API_KEY=...` and `ROBLOX_SERVER_LINK=...`. Keep it `chmod 600`; git ignores it.
-3. **Terminal permissions:** in System Settings → Privacy & Security, allow **Terminal** under **Accessibility**, **Screen Recording** and **Input Monitoring**, then restart Terminal.
-4. **Roblox settings:** Camera Mode **Classic**, chat hidden, graphics quality manual (fixed), fullscreen.
-5. **macOS settings:** Do Not Disturb on, automatic update installs off, screen saver / display-off set to **Never**.
-
-## Live checks (do these once, with Roblox open at the lever)
-
-```zsh
-.venv/bin/python -m sandwich_bot.calibrate test     # prints what the bot sees, saves debug/calibrate_test.jpg
-.venv/bin/python -m sandwich_bot.calibrate input    # synthetic input must NOT pause; your touch MUST pause; typing r + Return resumes
-.venv/bin/python -m sandwich_bot.calibrate home     # clicks Home, confirms the Pull Lever prompt
-.venv/bin/python -m sandwich_bot.calibrate camera   # do the arrow keys turn the camera? (else set "rotate_method": "drag" in config.json)
-.venv/bin/python -m sandwich_bot.calibrate lever    # one lever pull + label reads
-./run.sh --dry-run --pulls 30
-./run.sh --once
-```
-
-Any setting in `sandwich_bot/config.py` can be overridden with a `config.json` in the project folder.
+- **The overlay:** macOS leaves it out of every screenshot, and it only takes clicks from the user's own pointer.
+- **A locked Mac:** the bot waits for the unlock instead of trying to "recover".
 
 ## Recovery
 
 - **Disconnected:** it clicks **Reconnect**.
-- **Roblox closed or stuck:** it rejoins the private server via its link. After 3 failed tries it joins a public server instead and notifies you.
-- **Still stuck after 3 failures in a row:** it asks Claude (Claude Opus 5.5, low effort) to look at a screenshot and pick one action from a fixed, safe list.
-  - Spending is capped at **$1/day** and tracked in `state.json`.
+- **Roblox closed or stuck:** it rejoins the private server via its link (Settings). After 3 failed tries it joins a public server instead and notifies you.
+- **The bot itself quit:** the app restarts it (at most 3 times in 30 minutes).
+- **Still stuck after 3 failures in a row (optional, off by default):** it asks Claude (Claude Opus 5.5, low effort) to look at a screenshot of the game and pick one action from a fixed, safe list.
+  - Needs your own Anthropic API key (Settings → Recovery).
+  - Spending is capped at **$1/day**.
   - Server-side refusal fallbacks are enabled, so a declined request is retried on another model.
 
-## Tests
+## For developers
+
+Python 3.11 with pyobjc, in `.venv/` (`requirements.txt`; packaging tools in `requirements-build.txt`).
 
 ```zsh
-.venv/bin/python tools/extract_fixtures.py   # frames from data/*.mov -> tests/fixtures (git-ignored)
-.venv/bin/python -m pytest -q
+.venv/bin/python -m sandwich_bot.app       # the app from source (= double-click "Sandwich Bot.command")
+./run.sh [--dry-run [--pulls N]] [--once]  # the bot alone, in a terminal (r / p / q + Return)
+.venv/bin/python -m pytest -q              # tests
+packaging/build.sh                         # build/dist/Sandwicher.app and build/Sandwicher-<version>.dmg
 ```
+
+- **Permissions from source:** run from source, the app and bot use the permissions of the app that launched them (Terminal, or your editor).
+- **Data folder:** the project folder (`state.json`, `logs/`, `debug/`), unless `SANDWICHER_HOME` is set.
+- **Settings:** any key of `sandwich_bot/config.py` can be overridden in a `config.json` in the data folder.
+- **Live checks** (Roblox open, fullscreen, at the lever):
+
+  ```zsh
+  .venv/bin/python -m sandwich_bot.calibrate test     # what the bot sees (saves an annotated Roblox frame)
+  .venv/bin/python -m sandwich_bot.calibrate input    # synthetic input must NOT pause; your touch MUST pause
+  .venv/bin/python -m sandwich_bot.calibrate home     # clicks Home, confirms the Pull Lever prompt
+  .venv/bin/python -m sandwich_bot.calibrate lever    # one lever pull + label reads
+  ```
+- **Test fixtures:** `tools/extract_fixtures.py` cuts the test fixtures from recordings in `data/*.mov` (git-ignored).

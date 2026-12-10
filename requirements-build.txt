@@ -1,0 +1,4 @@
+# Building Sandwicher.app (packaging/build.sh); install into .venv
+-r requirements.txt
+pyinstaller==6.22.3
+dmgbuild==2.0.0

@@ -1,0 +1,22 @@
+#!/bin/zsh
+# Build Sandwicher.app and its installer disk image:
+#   packaging/build.sh            -> build/dist/Sandwicher.app, build/Sandwicher-<version>.dmg
+# Ad-hoc signed only (no Apple developer certificate): macOS asks users to
+# "Open Anyway" the first time.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+PY=./.venv/bin/python
+VERSION=$(sed -n 's/^VERSION = "\(.*\)"/\1/p' sandwich_bot/app/controller.py)
+echo "== Sandwicher $VERSION"
+$PY packaging/make_art.py
+rm -rf build/dist build/work
+$PY -m PyInstaller --noconfirm --clean --log-level WARN --distpath build/dist --workpath build/work packaging/sandwicher.spec
+APP=build/dist/Sandwicher.app
+xattr -cr "$APP"
+codesign --force --deep --sign - "$APP"
+codesign --verify --deep --strict "$APP"
+"$APP/Contents/MacOS/Sandwicher" --selftest
+DMG="build/Sandwicher-$VERSION.dmg"
+rm -f "$DMG"
+$PY -m dmgbuild -s packaging/dmg_settings.py -D app="$APP" -D here="$PWD/packaging" -D icon="$PWD/build/Sandwicher.icns" "Sandwicher" "$DMG"
+echo "== built $APP and $DMG ($(du -h "$DMG" | cut -f1))"

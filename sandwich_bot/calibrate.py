@@ -20,7 +20,7 @@ import numpy as np
 from . import config, roblox
 from . import vision as V
 from .capture import screen_points, snap
-from .config import ROOT
+from .config import DATA as ROOT   # state, logs and debug frames live in the data folder
 from .game import Game
 from .inputs import Controller, InputMonitor, Inputs
 from .scheduler import Scheduler

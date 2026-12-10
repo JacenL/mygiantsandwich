@@ -15,3 +15,9 @@ tests/fixtures/
 
 # control panel settings (hotkey)
 panel.json
+
+# app settings (may hold an API key)
+settings.json
+
+# app builds
+build/

@@ -31,6 +31,88 @@ def frontmost_is_roblox() -> bool:
     return any(bool(a.isActive()) for a in apps or [])
 
 
+def screen_locked() -> bool:
+    """Is the Mac's screen locked (nothing can be seen or pressed until it is unlocked)?"""
+    try:
+        d = Quartz.CGSessionCopyCurrentDictionary()
+        return bool(d and d.get("CGSSessionScreenIsLocked"))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def activate() -> None:
+    """Bring Roblox forward. LaunchServices does this without Apple Events, so
+    no 'control Roblox' permission is needed (also from the packaged app)."""
+    subprocess.run(["open", "-b", ROBLOX_BUNDLE], capture_output=True, timeout=10)
+
+
+def _pid() -> int | None:
+    apps = NSRunningApplication.runningApplicationsWithBundleIdentifier_(ROBLOX_BUNDLE)
+    for a in apps or []:
+        if not a.isTerminated():
+            return int(a.processIdentifier())
+    return None
+
+
+def _main_window():
+    """Roblox's main window as an Accessibility element, or None (Roblox not
+    running, or no Accessibility permission)."""
+    pid = _pid()
+    if pid is None:
+        return None
+    try:
+        import ApplicationServices as AS
+    except ImportError:          # pragma: no cover -- part of requirements.txt
+        return None
+    app = AS.AXUIElementCreateApplication(pid)
+    for attr in ("AXMainWindow", "AXFocusedWindow"):
+        err, w = AS.AXUIElementCopyAttributeValue(app, attr, None)
+        if err == 0 and w is not None:
+            return w
+    err, wins = AS.AXUIElementCopyAttributeValue(app, "AXWindows", None)
+    return wins[0] if err == 0 and wins else None
+
+
+def is_fullscreen() -> bool | None:
+    """Is Roblox in macOS full screen? None when it cannot be told."""
+    w = _main_window()
+    if w is None:
+        return None
+    import ApplicationServices as AS
+    err, fs = AS.AXUIElementCopyAttributeValue(w, "AXFullScreen", None)
+    return bool(fs) if err == 0 else None
+
+
+def ensure_fullscreen(wait_s: float = 4.0) -> bool:
+    """Put Roblox in full screen if it is in a window (every screen position the
+    bot uses is measured on the full-screen game). True if it was switched now."""
+    w = _main_window()
+    if w is None:
+        return False
+    import ApplicationServices as AS
+    err, fs = AS.AXUIElementCopyAttributeValue(w, "AXFullScreen", None)
+    if err != 0 or fs:
+        return False
+    log.warning("Roblox is in a window: switching it to full screen")
+    if AS.AXUIElementSetAttributeValue(w, "AXFullScreen", True) != 0:
+        log.warning("could not switch Roblox to full screen")
+        return False
+    end = time.time() + wait_s
+    while time.time() < end:
+        time.sleep(0.25)
+        if is_fullscreen():
+            time.sleep(1.0)      # the slide into its own Space
+            return True
+    return True
+
+
+def window_info() -> dict:
+    """For the app's checklist: is Roblox running, in front, in full screen?"""
+    running = _pid() is not None
+    return {"running": running, "front": running and frontmost_is_roblox(),
+            "fullscreen": is_fullscreen() if running else None}
+
+
 def front_app():
     """The app owning the top on-screen window, or None."""
     wins = Quartz.CGWindowListCopyWindowInfo(
@@ -53,14 +135,26 @@ def focus(wait_visible: float = 6.0) -> bool:
         app = front_app()
         if app is not None and str(app.bundleIdentifier() or "") != ROBLOX_BUNDLE:
             _came_from = app
-    subprocess.run(["osascript", "-e", 'tell application "Roblox" to activate'],
-                   capture_output=True, timeout=10)
+    activate()
     from . import vision
     from .capture import snap
-    end = time.time() + wait_visible
+    t0 = time.time()
+    end = t0 + wait_visible
     time.sleep(0.4)
+    checked_fs = False
+    nudged = False
     while time.time() < end:
+        if not nudged and time.time() - t0 > 2.0 and not frontmost_is_roblox() and not screen_locked():
+            nudged = True
+            # the older way (an Apple Event; the packaged app asks once for permission)
+            subprocess.run(["osascript", "-e", f'tell application id "{ROBLOX_BUNDLE}" to activate'],
+                           capture_output=True, timeout=10)
         if frontmost_is_roblox():
+            if not checked_fs:
+                checked_fs = True
+                if ensure_fullscreen():
+                    end = max(end, time.time() + 3)
+                    continue
             fr = snap()
             if vision.in_game(fr) or vision.disconnected(fr) or vision.loading_screen(fr):
                 time.sleep(0.3)   # let the slide animation fully settle
@@ -81,8 +175,19 @@ def leave() -> None:
 
 
 def quit_app() -> None:
-    subprocess.run(["osascript", "-e", 'tell application "Roblox" to quit'], capture_output=True, timeout=10)
-    time.sleep(3)
+    """Quit Roblox (a polite SIGTERM, then forced). No Apple Events: those would
+    need a 'control Roblox' permission."""
+    import os
+    import signal
+    pid = _pid()
+    if pid is not None:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            pass
+        end = time.time() + 5
+        while time.time() < end and is_running():
+            time.sleep(0.25)
     if is_running():
         subprocess.run(["pkill", "-x", "RobloxPlayer"], capture_output=True)
         time.sleep(2)

@@ -1,7 +1,7 @@
 """Plain job runner (no window of its own): runs job files from debug/jobs/.
 
-The control panel (``Sandwich Bot.command``) does the same and more; this is
-the minimal version. Its Terminal window minimises itself. Lines typed in it
+For developers: the Sandwicher app is the normal way to run the bot; this
+runs live checks and probes. Its Terminal window minimises itself. Lines typed in it
 (r / p / q + Return) go to the running job. See sandwich_bot/jobs.py.
 """
 from __future__ import annotations

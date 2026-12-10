@@ -10,9 +10,27 @@ from __future__ import annotations
 import copy
 import json
 import os
+import sys
 from dataclasses import dataclass
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+APP_NAME = "Sandwicher"
+FROZEN = bool(getattr(sys, "frozen", False))     # running inside the packaged Sandwicher.app
+
+
+def _data_dir() -> str:
+    """Where state.json, settings, logs and debug frames live: $SANDWICHER_HOME, else
+    ~/Library/Application Support/Sandwicher for the packaged app, else the project
+    folder (running from source)."""
+    d = os.environ.get("SANDWICHER_HOME")
+    if d:
+        return os.path.abspath(os.path.expanduser(d))
+    if FROZEN:
+        return os.path.join(os.path.expanduser("~/Library/Application Support"), APP_NAME)
+    return ROOT
+
+
+DATA = _data_dir()
 
 
 @dataclass(frozen=True)
@@ -130,7 +148,7 @@ def _merge(base: dict, over: dict) -> dict:
 
 
 def load(path: str | None = None) -> dict:
-    path = path or os.path.join(ROOT, "config.json")
+    path = path or os.path.join(DATA, "config.json")
     cfg = copy.deepcopy(DEFAULTS)
     if os.path.exists(path):
         with open(path) as f:
@@ -139,9 +157,11 @@ def load(path: str | None = None) -> dict:
 
 
 def load_env() -> dict[str, str]:
-    """Read KEY=VALUE pairs from .env without exporting them globally."""
+    """Secrets and links, without exporting them globally: KEY=VALUE pairs from
+    .env in the data folder, then the Sandwicher app's settings (server link,
+    Claude API key), then the process environment."""
     env: dict[str, str] = {}
-    p = os.path.join(ROOT, ".env")
+    p = os.path.join(DATA, ".env")
     if os.path.exists(p):
         with open(p) as f:
             for line in f:
@@ -150,4 +170,13 @@ def load_env() -> dict[str, str]:
                     continue
                 k, v = line.split("=", 1)
                 env[k.strip()] = v.strip().strip('"').strip("'")
+    from . import settings
+    st = settings.load()
+    if st.get("server_link"):
+        env["ROBLOX_SERVER_LINK"] = st["server_link"]
+    if st["rescue"].get("api_key"):
+        env["ANTHROPIC_API_KEY"] = st["rescue"]["api_key"]
+    for k in ("ROBLOX_SERVER_LINK", "ANTHROPIC_API_KEY"):
+        if os.environ.get(k):
+            env[k] = os.environ[k]
     return env

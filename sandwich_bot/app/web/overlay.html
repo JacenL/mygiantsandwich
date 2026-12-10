@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Sandwicher overlay</title>
+<link rel="stylesheet" href="overlay.css">
+</head>
+<body>
+<div class="ov" id="ov" data-phase="idle">
+  <div class="head" id="head">
+    <span class="logo" data-logo></span>
+    <span class="name">Sandwicher</span>
+    <span class="pill" id="pill"><span class="dot"></span><span id="pill-t">Ready</span></span>
+    <button class="mini" id="collapse" title="Shrink"><i data-ic="minus"></i></button>
+  </div>
+  <div class="slim" id="slim">
+    <span class="dot" id="slim-dot"></span><span class="slim-t" id="slim-t">Running</span>
+    <span class="slim-time num" id="slim-time">0:00</span>
+    <span class="strip" id="strip"></span>
+    <button class="mini" id="expand" title="Expand"><i data-ic="plus"></i></button>
+  </div>
+  <div class="body" id="body">
+    <div class="time"><span class="num" id="run">0:00:00</span><span class="time-l" id="run-l">running</span></div>
+
+    <div class="count-wrap" id="count-wrap">
+      <svg viewBox="0 0 80 80" class="cring"><circle class="track" cx="40" cy="40" r="34"/><circle class="bar" id="cbar" cx="40" cy="40" r="34" stroke-dasharray="213.6" stroke-dashoffset="0"/></svg>
+      <span class="cnum num" id="cnum">3</span>
+      <div class="ctext"><b id="ctitle">Starting</b><span>Hands off the mouse and keyboard</span></div>
+    </div>
+
+    <div class="act" id="act">
+      <span class="act-ic" id="act-ic"></span>
+      <div class="act-txt"><div class="act-a" id="act-a">Starting up</div><div class="act-d" id="act-d"></div></div>
+    </div>
+    <div class="wait" id="wait"><i></i></div>
+    <div class="held" id="held"></div>
+
+    <div class="rows" id="rows"></div>
+
+    <div class="facts">
+      <div><span>Next free</span><b id="f-next">—</b></div>
+      <div><span>Delivered</span><b id="f-del">0</b></div>
+    </div>
+
+    <div class="banner" id="banner"></div>
+
+    <div class="btns" id="btns">
+      <button class="b" id="b-pause"><i data-ic="pause"></i><span>Pause</span></button>
+      <button class="b stop" id="b-stop"><i data-ic="stop"></i><span>Stop</span></button>
+    </div>
+    <div class="keys"><kbd data-hk="toggle">⌃⌥P</kbd> <span id="k-toggle-l">pause</span> · <kbd data-hk="stop">⌃⌥Q</kbd> stop</div>
+  </div>
+</div>
+<script src="common.js"></script>
+<script src="overlay.js"></script>
+</body>
+</html>
