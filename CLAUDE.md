@@ -17,7 +17,7 @@ Python 3.11 with pyobjc, in `.venv/`. The release is the PyInstaller-built `Sand
 ## Commands
 
 ```zsh
-.venv/bin/python -m pytest -q                                   # all tests (~16 s)
+.venv/bin/python -m pytest -q                                   # all tests (~30 s; tests/test_soak.py checks memory stays flat)
 .venv/bin/python -m pytest -q tests/test_rows.py -k glows       # one file / one test
 .venv/bin/python -m pyflakes sandwich_bot tools tests packaging # lint (keep it clean)
 .venv/bin/python -m sandwich_bot.app [--dev]                    # the app from source (= "Sandwich Bot.command")
@@ -98,6 +98,17 @@ packaging/build.sh                                              # build/dist/San
   - When every machine is busy: learn a missing route, then pre-fetch the food whose machine frees first.
   - Recovery escalates: Reconnect → rejoin the private server (falls back to a public one) → optional Claude vision rescue (`rescue.py`, $1/day cap, off unless switched on in the app).
   - `--app`: run by the app. Its settings apply, the status pipe is on, hotkeys belong to the app, and stdin takes `p` / `r` / `q` / `s`.
+  - **Never a runaway loop.** These guards exist because each was seen live:
+    - `RunawayGuard`: 20 steps within a minute is a loop. Slow down 15/30/45/60 s, then stop.
+    - 15 failed recoveries in a row: stop.
+    - Roblox not coming to the front 10 times in a row: one recovery.
+    - A roll with no readable label for 20 pulls: one camera reset, then `NeedRecovery`.
+    - The lever label-confirm wait is capped at 8 s. Rejoins are capped at 4 an hour.
+    - `_watch_memory`: stop above `memory_limit_mb` (1500).
+    - A system dialog over the game (`roblox.blocking_dialog`, e.g. macOS re-confirming screen recording) raises `ScreenBlocked`. The bot waits; it never answers the dialog, recovers or rejoins under it.
+      While it waits, `InputMonitor.waiting_on_dialog` has the dialog's frame: pointer moves and clicks on the dialog do not auto-pause (the notification promises it carries on by itself; live, the click on Allow paused it). Keys and clicks elsewhere still pause. After a wait (or an unlock) Roblox is brought forward only if not paused.
+  - **Exit codes:** 0 done/stopped, 2 setup (permissions), 3 memory, 4 stuck (`_stop_stuck`, with a notification).
+  - Every step runs in an `objc.autorelease_pool()`.
 - **`game.py` (`Game`) – every in-game action.** Each action re-reads the screen.
   - Home and the standard camera.
   - Roll, buy, collect, trash.
@@ -116,6 +127,7 @@ packaging/build.sh                                              # build/dist/San
   - events: `delivered`, `rolled`, `started`, `collected`, `trashed`, `recover`, `rejoin`, `notify`, `error`.
 
   Without the variable it is a no-op. `notify()` goes through it when the app runs the bot.
+- **`sysmon.py` – memory readings by direct calls only:** `proc_pid_rusage` for one pid, `sysctl` for the Mac. Never the process table.
 - **`settings.py` / `keys.py` – pure Python, shared by the app and the bot.**
   - `settings.json` is always validated (`clean`).
   - `keys.py` covers hotkey combos, key names and browser `KeyboardEvent.code` → macOS key code.
@@ -135,7 +147,15 @@ packaging/build.sh                                              # build/dist/San
   - Use `frontmost_is_roblox()`. `NSWorkspace.frontmostApplication` goes stale in long-running processes.
 - **`app/` – the Sandwicher app:**
   - `main.py`: AppKit glue. Windows, menus, the WKWebView bridge (`window.webkit.messageHandlers.sw`, JSON strings), the overlay panel, a 10 Hz tick, `--dev` job files.
-  - `controller.py`: all logic, no windows, unit-tested. Phases `idle` / `countdown` / `starting` / `running` / `paused` / `stopping`; restarts after a crash; settings; hotkeys.
+  - `controller.py`: all logic, no windows, unit-tested. Phases `idle` / `countdown` / `starting` / `running` / `paused` / `stopping`; settings; hotkeys.
+    - Restart policy, never a loop:
+      - none after a user stop, code 0, 2 (setup) or 4 (stuck);
+      - memory (3, or ended by the app's 2.5 GB cap): once an hour;
+      - crashes: after 10 s, 60 s, 300 s (3 per 30 min), and never after two crashes within 90 s of starting;
+      - never while the Mac is short of memory (`sysmon.mac_is_short_of_memory`).
+    - A 5 s health look runs off the main thread: Roblox state, the bot's footprint, the Mac's free memory and swap.
+    - After an unexpected exit the app posts key-ups (`ui.release_keys`), because a killed bot cannot let go of keys.
+    - At most 400 inbox messages per tick, so a log flood cannot freeze the window.
   - `botproc.py`: the child process.
   - `hotkeys.py`: a listen-only event tap for hotkeys and the user's real pointer.
   - `perms.py`: the three permissions.
@@ -152,7 +172,12 @@ packaging/build.sh                                              # build/dist/San
 Everything position-based assumes Roblox in full screen and the *standard view*, restored by `Game.normalize_camera` (at startup, after a pause, and when `view_off` notices a change):
 
 1. **Zoom:** hold I; the game stops at a fixed distance.
-2. **Tilt:** right-drag until the Collect label sits at `layout.COLLECT_Y` at Home.
+2. **Tilt:** `_set_tilt` sets it the same way from any tilt:
+   - drag far up (`TILT_TOP_PTS`); the game clamps the pitch, so this is always the same angle;
+   - drag down by `learned["tilt_from_top_pts"]` (default 1282, measured);
+   - fine-tune on the Collect label (`COLLECT_Y`). When food on the pedestal hides it, use the "Pull Lever" prompt (`PROMPT_Y` 0.540) instead.
+
+   If Home sees no lever prompt (camera looking up), it resets the tilt before giving up. `view_off` also checks the prompt when the label is hidden.
 3. **Yaw:** square on the plate. Arrow keys get it coarse (one tap is 2–4°); small horizontal right-drags then get it under a degree (`fine_yaw`; the gain is learned as `yaw_pts_per_x`).
 
 Yaw tracking (`Game._yaw_drag`):
@@ -168,7 +193,10 @@ Rows:
 Routes:
 - `learn_a_route` runs when idle, empty-handed, at a running machine. From the hub it centres that machine's screen with drags, then walks with W until its prompt shows and its screen is the nearest straight ahead.
 - Stored as `{turn_pts, walk}`.
+- `deliver_row` prefers free machines with a learned route.
 - `deliver_to` replays a route, then checks for an "Insert" prompt, the glow, and that the nearest screen is straight ahead. If any check fails, `_route_failed` drops the route, delivers by sight, and queues a row re-read.
+- A machine with no route yet is delivered by sight from beside its row, and that is not counted as a failure. Only an existing route that fails counts; after two failures the route is never learned again (`route_fails`).
+- Learning counts as a failure only if it walked and found no prompt. If the machine's screen was not read from the hub (a passing misread; live, the next try worked), that machine waits 10 minutes (`_learn_later`) without a strike.
 
 Boards still use the older approach: a 360° `scan_top` plus sight delivery.
 
@@ -185,6 +213,7 @@ Boards still use the older approach: a 360° `scan_top` plus sight delivery.
   - A purchase window is closed only via its image-matched X; if that fails, all input stops.
 - **Frames:** a capture taken while another app or a system alert was in front (`frame.roblox` False), or without Roblox's top bar, is never acted on or saved.
 - **Drags:** right-drags start in open 3D view. Over the chat window (top left) or a prompt panel, Roblox ignores them.
+- **System dialogs are the user's.** Never click, press keys at, or "recover" around a macOS dialog over the game. Wait for it (`ScreenBlocked`).
 - **The overlay must stay invisible to the bot and out of its way:**
   - `sharingType` none, so captures skip it.
   - It can never become key.
@@ -204,7 +233,30 @@ Boards still use the older approach: a 360° `scan_top` plus sight delivery.
 - **Full screen on this Mac:** the window is 1512×949 at y 33, below the notch. Captures are still the full 1512×982 screen.
   - Accessibility can read and set `AXFullScreen` only while Roblox's Space is the current one. Roblox reports no `AXWindows`; use `AXMainWindow` / `AXFocusedWindow`.
 - **Overlay over full-screen apps:** a nonactivating `NSPanel` (status level, join-all-spaces + full-screen-auxiliary) shows above full-screen Roblox, even from a regular (Dock) app. With `sharingType` none it is absent from `CGWindowListCreateImage`.
+  - `setFloatingPanel_` resets the level to floating (3), so set the level after it.
+  - Verified live 2026-12-10 with the packaged app:
+    - the overlay shows above the game, and an untagged click on its Stop button works;
+    - Roblox stays the frontmost app throughout;
+    - the ⌃⌥P hotkey pauses and resumes without the bot taking it for user input;
+    - `open -b` brings full-screen Roblox forward.
 - **Hotkeys:** Carbon `RegisterEventHotKey` did not fire for synthetic keys in tests, so the app uses a listen-only CGEventTap. The hotkey keystroke also reaches Roblox (harmless).
+- **Camera pitch** (`tools/probe_tilt_sweep.py`):
+  - The whole range is about 2100 drag points.
+  - The lever prompt is visible from about 600 points below the top and moves 0.000214 screen heights per point.
+  - Food on the pedestal hides the Collect label in the standard view.
+  - A blind ±400-point search for the label once left the camera looking at the floor, with every label unreadable for 20 minutes. Never search blind.
+- **A stuck process can hang `ps`, `pgrep` and `kill`:** after Roblox quit on 2026-12-10, every process-table call blocked uninterruptibly (even under `perl -e 'alarm N'`).
+  - The bot finds Roblox through LaunchServices (`roblox._pid`), never `pgrep`.
+  - Accessibility calls to Roblox have a 0.5 s messaging timeout.
+  - The app checks Roblox off its main thread.
+  - Check windows with `CGWindowListCopyWindowInfo`; it still works then.
+- **OCR memory:** building the CGImage with a bytes-backed `CGDataProviderCreateWithData` and no release callback leaked every image: about 6 MB per full-screen read, and macOS killed the app's bot after about 20 minutes. `ocr._to_cgimage` uses an `NSData` provider instead (flat about 250 MB). Measure RSS over 100+ calls when touching this code.
+  - The `NSData` must be created with `alloc().initWithBytes_length_`. `dataWithBytes_length_` is autoreleased, so outside a pool it piles up just the same (900 MB over 40 full screens).
+  - `frontmost_is_roblox` leaked about 0.3 MB per 1000 calls without a pool.
+- **Screen-recording re-confirmation:** macOS periodically shows a UserNotificationCenter dialog (layer 8, centred) asking to let the capturing app "bypass the system private window picker".
+  - It names the responsible app (VS Code when run from the editor).
+  - It covers the lever prompt and does not take focus.
+  - Only the user may answer it.
 
 ## User preferences
 

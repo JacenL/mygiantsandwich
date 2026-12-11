@@ -5,6 +5,7 @@ from sandwich_bot import config, game as game_mod
 from sandwich_bot.config import FOODS
 from sandwich_bot.game import Game, NeedRecovery
 from sandwich_bot.inputs import FORBIDDEN_KEYCODES, KEY, Controller, Inputs, Paused, Stopped
+from sandwich_bot.roblox import blocking_dialog as _real_blocking_dialog   # (before conftest stubs it)
 from sandwich_bot.scheduler import Scheduler
 
 CFG = config.load()
@@ -258,3 +259,66 @@ def test_never_clicks_on_a_prompt_panel(g, frame):
     assert _clicks(g) == []
     assert g.click_world(fr, 700, 1300) is True       # well away from the panel
     assert len(_clicks(g)) == 1
+
+
+
+def test_rejoin_is_capped_per_hour(g, monkeypatch):
+    """A rejoin quits Roblox: never over and over."""
+    monkeypatch.setattr(game_mod.roblox, "is_running", lambda: False)
+    monkeypatch.setattr(game_mod.roblox, "open_url", lambda url: None)
+    monkeypatch.setattr(game_mod.roblox, "focus", lambda *a, **k: True)
+    g.wait_in_game = lambda timeout: True
+    g.sleep = lambda s: None
+    g.home = lambda *a, **k: None
+    for _ in range(4):
+        g.rejoin()
+    with pytest.raises(NeedRecovery):
+        g.rejoin()
+
+
+
+def test_a_dialog_over_the_game_is_waited_for_not_fought(g, monkeypatch):
+    """A system dialog (e.g. macOS re-confirming screen recording) covers the lever:
+    the bot must stop acting and wait, never retry Home over and over."""
+    from sandwich_bot.game import ScreenBlocked
+    monkeypatch.setattr(game_mod.roblox, "blocking_dialog", lambda *a, **k: "UserNotificationCenter")
+    g._blocked_checked = 0.0
+    with pytest.raises(ScreenBlocked):
+        g.guard()
+
+
+def test_blocking_dialog_finds_only_central_foreign_windows(monkeypatch):
+    from sandwich_bot import roblox as R
+    wins = [
+        {"kCGWindowOwnerName": "Window Server", "kCGWindowLayer": 24, "kCGWindowAlpha": 1.0,
+         "kCGWindowBounds": {"X": 0, "Y": 0, "Width": 1512, "Height": 33}},
+        {"kCGWindowOwnerName": "Sandwicher", "kCGWindowLayer": 25, "kCGWindowAlpha": 1.0,
+         "kCGWindowBounds": {"X": 1266, "Y": 259, "Width": 236, "Height": 423}},
+        {"kCGWindowOwnerName": "Vorssaint", "kCGWindowLayer": 26, "kCGWindowAlpha": 1.0,
+         "kCGWindowBounds": {"X": 612, "Y": 0, "Width": 287, "Height": 32}},
+        {"kCGWindowOwnerName": "NotificationCenter", "kCGWindowLayer": 23, "kCGWindowAlpha": 1.0,
+         "kCGWindowBounds": {"X": 1150, "Y": 40, "Width": 350, "Height": 80}},
+        {"kCGWindowOwnerName": "Roblox", "kCGWindowLayer": 0, "kCGWindowAlpha": 1.0,
+         "kCGWindowBounds": {"X": 0, "Y": 33, "Width": 1512, "Height": 949}},
+    ]
+    monkeypatch.setattr(R.Quartz, "CGWindowListCopyWindowInfo", lambda *a: wins)
+    assert _real_blocking_dialog(1512, 982) is None    # menu bar, overlay, notch app, a banner, the game
+    wins.insert(0, {"kCGWindowOwnerName": "UserNotificationCenter", "kCGWindowLayer": 8, "kCGWindowAlpha": 1.0,
+                    "kCGWindowBounds": {"X": 626, "Y": 169, "Width": 260, "Height": 364}})
+    assert _real_blocking_dialog(1512, 982) == "UserNotificationCenter"
+    assert _real_blocking_dialog(1512, 982, with_rect=True) == ("UserNotificationCenter", (626, 169, 260, 364))
+
+
+
+def test_no_recovery_or_rejoin_under_a_dialog(g, monkeypatch):
+    """Under a system dialog the game cannot be seen (nor its Reconnect button):
+    recovering -- or quitting Roblox to rejoin -- would be blind."""
+    from sandwich_bot.game import ScreenBlocked
+    quits = []
+    monkeypatch.setattr(game_mod.roblox, "blocking_dialog", lambda *a, **k: "UserNotificationCenter")
+    monkeypatch.setattr(game_mod.roblox, "quit_app", lambda: quits.append(1))
+    with pytest.raises(ScreenBlocked):
+        g.recover("not in game")
+    with pytest.raises(ScreenBlocked):
+        g.rejoin()
+    assert not quits

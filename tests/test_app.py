@@ -135,6 +135,10 @@ class FakeProc:
     def kill_now(self):
         pass
 
+    @property
+    def pid(self):
+        return 4242 if self.running else None
+
 
 class FakeUI:
     def __init__(self):
@@ -158,6 +162,9 @@ class FakeUI:
     def set_overlay(self, v):
         self.overlay.append(v)
 
+    def release_keys(self):
+        self.released = getattr(self, "released", 0) + 1
+
     def mac_notify(self, title, text):
         self.notes.append(text)
 
@@ -170,6 +177,7 @@ def ctl(tmp_path, monkeypatch):
     monkeypatch.setattr(C.perms, "status", lambda: {"screen": True, "accessibility": True, "input": True})
     monkeypatch.setattr(C.roblox, "is_running", lambda: True)
     monkeypatch.setattr(C.roblox, "window_info", lambda: {"running": True, "front": False, "fullscreen": True})
+    monkeypatch.setattr(C.sysmon, "mac_is_short_of_memory", lambda: None)
     clock = {"t": 1000.0}
     c = C.Controller(FakeUI(), proc_factory=FakeProc, clock=lambda: clock["t"])
     c._clock = clock
@@ -212,14 +220,20 @@ def test_pause_resume_and_stop(ctl):
     assert ctl.phase == "idle" and not ctl.ui.notes      # the user stopped it: no notification
 
 
+def _crash(c, code=1, after=600):
+    c._clock["t"] += after                      # how long it ran before quitting
+    c.proc.running = False
+    c.proc.on_exit(code)
+    c.tick()
+
+
 def test_crash_restarts_but_permission_errors_do_not(ctl):
     ctl.settings["countdown_s"] = 0
     ctl.start()
-    ctl.proc.running = False
-    ctl.proc.on_exit(1)
-    ctl.tick()
+    _crash(ctl)
     assert ctl.phase == "countdown" and ctl.countdown["action"] == "restart"
-    _advance(ctl, 9)
+    assert ctl.ui.released == 1                 # keys let go of after an unexpected exit
+    _advance(ctl, 11)
     assert ctl.phase == "starting" and len(ctl.proc.started) == 2
     ctl.proc.on_status({"event": "error", "code": "screen_recording", "text": "can't see the screen"})
     ctl.proc.running = False
@@ -290,3 +304,95 @@ def test_runner_bot_job_uses_the_usual_flags():
     from sandwich_bot import jobs
     name, argv, out = jobs.bot_job()
     assert name == "bot" and out == "bot" and argv[-1].startswith("--")
+
+
+
+# ------------------------------------------------------- never a restart loop
+def test_crash_restarts_back_off_and_end(ctl):
+    ctl.settings["countdown_s"] = 0
+    ctl.start()
+    delays = []
+    for _ in range(4):
+        _crash(ctl, after=300)
+        if ctl.phase != "countdown":
+            break
+        delays.append(ctl.countdown["total"])
+        _advance(ctl, ctl.countdown["total"] + 1)
+    assert delays == [10, 60, 300]              # slower each time...
+    assert ctl.phase == "idle" and ctl.exit_info["error"] == "crash"       # ...then it stays stopped
+    assert len(ctl.proc.started) == 4 and ctl.ui.notes
+
+
+def test_two_quick_crashes_stop_it(ctl):
+    ctl.settings["countdown_s"] = 0
+    ctl.start()
+    _crash(ctl, after=20)
+    assert ctl.phase == "countdown"
+    _advance(ctl, 11)
+    _crash(ctl, after=20)
+    assert ctl.phase == "idle" and "right after starting" in ctl.exit_info["text"]
+
+
+def test_memory_exit_restarts_once_an_hour(ctl):
+    ctl.settings["countdown_s"] = 0
+    ctl.start()
+    _crash(ctl, code=3, after=3000)
+    assert ctl.phase == "countdown" and ctl.countdown["total"] == 15
+    _advance(ctl, 16)
+    _crash(ctl, code=3, after=1200)
+    assert ctl.phase == "idle" and ctl.exit_info["error"] == "memory"
+
+
+def test_stuck_bot_is_never_restarted(ctl):
+    ctl.settings["countdown_s"] = 0
+    ctl.start()
+    ctl.proc.on_log("2026-12-10 18:00:00 WARNING bot.input: STOPPED: it kept repeating the same steps")
+    _crash(ctl, code=4)
+    assert ctl.phase == "idle" and ctl.exit_info["error"] == "stuck"
+    assert "repeating" in ctl.exit_info["text"] and len(ctl.proc.started) == 1
+
+
+def test_app_ends_a_bot_past_the_memory_cap(ctl):
+    from sandwich_bot.app import controller as C
+    ctl.settings["countdown_s"] = 0
+    ctl.start()
+    ctl.inbox.put(("memkill", C.HARD_CAP_MB + 300))
+    ctl.tick()
+    assert ctl.proc.stopped == 1 and ctl.phase == "stopping"
+    _crash(ctl, code=-15)                       # ended by the app: counts as memory, not a crash
+    assert ctl.phase == "countdown" and ctl.countdown["total"] == 15
+
+
+def test_no_start_or_restart_when_the_mac_is_short_of_memory(ctl, monkeypatch):
+    from sandwich_bot.app import controller as C
+    monkeypatch.setattr(C.sysmon, "mac_is_short_of_memory", lambda: "only 4% of the Mac's memory is free")
+    ctl.start()
+    assert ctl.phase == "idle" and not ctl.proc.started and "4%" in ctl.exit_info["text"]
+    monkeypatch.setattr(C.sysmon, "mac_is_short_of_memory", lambda: None)
+    ctl.settings["countdown_s"] = 0
+    ctl.start()
+    monkeypatch.setattr(C.sysmon, "mac_is_short_of_memory", lambda: "the Mac is using 7.3 GB of swap")
+    _crash(ctl)
+    assert ctl.phase == "idle" and "swap" in ctl.exit_info["text"]
+
+
+def test_health_reaches_the_page(ctl, monkeypatch):
+    from sandwich_bot.app import controller as C
+    monkeypatch.setattr(C.sysmon, "footprint_mb", lambda pid=None: 312.4)
+    monkeypatch.setattr(C.sysmon, "free_memory_percent", lambda: 71)
+    monkeypatch.setattr(C.sysmon, "swap_used_mb", lambda: 0.0)
+    ctl.settings["countdown_s"] = 0
+    ctl.start()
+    ctl._look(4242)
+    ctl.tick()
+    assert ctl.health == {"bot_mb": 310, "free_pct": 71, "swap_mb": 0}
+    assert "health" in ctl.ui.sent
+
+
+def test_a_flood_of_messages_never_holds_the_window(ctl):
+    for i in range(5000):
+        ctl.inbox.put(("log", f"2026-12-10 18:00:00 INFO    bot.game: line {i}"))
+    ctl.tick()
+    assert ctl.inbox.qsize() >= 4600                    # the rest waits for the next ticks (+ a health look)
+    logs = [d for k, d in [(k, None) for k in ctl.ui.sent] if k == "logs"]
+    assert logs

@@ -28,6 +28,7 @@
         case "timeline": st.timeline.push(data); if (st.timeline.length > 300) st.timeline.shift(); break;
         case "hover": st.hover = data.on; break;
         case "tap": st.tapOk = data.ok; break;
+        case "health": st.health = data; break;
       }
       const h = SW.handlers[kind];
       if (h) h(data);

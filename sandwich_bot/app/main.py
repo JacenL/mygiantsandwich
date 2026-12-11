@@ -295,6 +295,7 @@ class SandwicherApp:
         h = self.overlay_h
         panel = OverlayPanel.alloc().initWithContentRect_styleMask_backing_defer_(
             NSMakeRect(0, 0, OVERLAY_W, h), PANEL_STYLE, NSBackingStoreBuffered, False)
+        panel.setFloatingPanel_(True)                   # (sets the floating level: set ours after it)
         panel.setLevel_(25)                             # status window level: above full-screen apps
         panel.setCollectionBehavior_(PANEL_BEHAVIOR)
         panel.setHidesOnDeactivate_(False)
@@ -302,7 +303,6 @@ class SandwicherApp:
         panel.setBackgroundColor_(NSColor.clearColor())
         panel.setHasShadow_(True)
         panel.setSharingType_(0)                        # left out of every screenshot: the bot never sees it
-        panel.setFloatingPanel_(True)
         panel.setBecomesKeyOnlyIfNeeded_(True)
         panel.setWorksWhenModal_(True)
         panel.setIgnoresMouseEvents_(True)
@@ -372,6 +372,23 @@ class SandwicherApp:
 
     def dock_badge(self, text):
         NSApp().dockTile().setBadgeLabel_(text)
+
+    def release_keys(self):
+        """After the bot ended: let go of every key (and the right mouse button) it
+        may have been holding -- a bot that was killed cannot do it itself, and Roblox
+        would keep walking. Tagged like the bot's own events; a key-up nobody
+        pressed does nothing."""
+        import Quartz
+
+        from ..inputs import KEY, MAGIC
+        src = Quartz.CGEventSourceCreate(Quartz.kCGEventSourceStateHIDSystemState)
+        events = [Quartz.CGEventCreateKeyboardEvent(src, code, False) for code in sorted(set(KEY.values()))]
+        loc = Quartz.CGEventGetLocation(Quartz.CGEventCreate(None))
+        events.append(Quartz.CGEventCreateMouseEvent(src, Quartz.kCGEventRightMouseUp, loc, Quartz.kCGMouseButtonRight))
+        for ev in events:
+            Quartz.CGEventSetIntegerValueField(ev, Quartz.kCGEventSourceUserData, MAGIC)
+            Quartz.CGEventSetFlags(ev, 0)
+            Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
 
     def activate_roblox(self):
         threading.Thread(target=roblox.activate, daemon=True).start()

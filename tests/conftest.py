@@ -25,3 +25,12 @@ def fixture_frame(name: str) -> Frame:
 @pytest.fixture
 def frame():
     return fixture_frame
+
+
+@pytest.fixture(autouse=True)
+def _no_real_screen_state(monkeypatch):
+    """Tests never depend on what is on the real screen right now (a system dialog,
+    a locked Mac): by default there is neither; a test can say otherwise."""
+    from sandwich_bot import roblox
+    monkeypatch.setattr(roblox, "blocking_dialog", lambda *a, **k: None)
+    monkeypatch.setattr(roblox, "screen_locked", lambda: False)

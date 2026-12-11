@@ -39,6 +39,8 @@ kbd { font: 650 10px/1 -apple-system, sans-serif; padding: 2px 4px; border-radiu
 [data-phase="starting"] .pill, [data-phase="countdown"] .pill { background: rgba(255, 181, 71, .16); color: var(--accent); }
 [data-phase="paused"] .pill { background: rgba(255, 194, 75, .17); color: var(--warn); }
 [data-phase="stopping"] .pill, [data-phase="idle"] .pill { background: rgba(255, 93, 115, .14); color: var(--bad); }
+[data-blocked="1"] .pill { background: rgba(255, 194, 75, .17); color: var(--warn); }
+[data-blocked="1"] .act-ic { background: rgba(255, 194, 75, .17); color: var(--warn); }
 
 .body { padding: 0 12px 11px; }
 .time { display: flex; align-items: baseline; gap: 6px; margin: -2px 0 9px; }

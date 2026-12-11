@@ -218,7 +218,8 @@ class Inputs:
     def click_norm(self, nx: float, ny: float, **kw):
         self.click(nx * self.Wp, ny * self.Hp, **kw)
 
-    def right_drag(self, dx_pts: float, dy_pts: float = 0.0, steps: int = 12, at=(0.70, 0.62)):
+    def right_drag(self, dx_pts: float, dy_pts: float = 0.0, steps: int = 12, at=(0.70, 0.62),
+                   step_pts: int = 10):
         """Turn the Roblox camera: hold the right button and move by (dx, dy) points
         (dy > 0 tilts it to look further down). Starts at ``at`` (normalised): open
         3D view -- over the chat window (top left) or a prompt panel Roblox ignores
@@ -228,7 +229,7 @@ class Inputs:
         if self.in_no_click(*at):
             raise ValueError(f"refusing to start a drag inside a no-click area at {at}")
         cx, cy = self.Wp * at[0], self.Hp * at[1]
-        steps = max(4, steps, int(max(abs(dx_pts), abs(dy_pts)) // 10))
+        steps = max(4, steps, int(max(abs(dx_pts), abs(dy_pts)) // max(1, step_pts)))
         self.move(cx, cy)
         self._sleep(0.03)
         down = Quartz.CGEventCreateMouseEvent(self._src, Quartz.kCGEventRightMouseDown, (cx, cy), Quartz.kCGMouseButtonRight)
@@ -290,6 +291,33 @@ class InputMonitor(threading.Thread):
         self._last_toggle = 0.0
         self._tap = None
         self.touch_reason = "you touched the keyboard/trackpad (resume: Control+Option+P, or type r + Return)"
+        # a system dialog the bot is waiting on: (x, y, w, h) in screen points, and
+        # until when pointer moves still belong to answering it
+        self.dialog_rect = None
+        self.dialog_grace_until = 0.0
+
+    def answering_dialog(self, etype, where) -> bool:
+        """The bot waits for the user to answer a system dialog and says it carries
+        on by itself afterwards: moving the pointer to the dialog and clicking it is
+        not 'the user took over'. Keys and clicks elsewhere still are. ``where`` is
+        the event's (x, y) in screen points."""
+        moves = (Quartz.kCGEventMouseMoved, Quartz.kCGEventLeftMouseDragged)
+        rect = self.dialog_rect
+        if rect is None:
+            return etype in moves and time.time() < self.dialog_grace_until
+        if etype in moves:
+            return True
+        if etype in (Quartz.kCGEventLeftMouseDown, Quartz.kCGEventRightMouseDown):
+            x, y, w, h = rect
+            m = 16                               # its shadow and a slightly-off click
+            return x - m <= where[0] <= x + w + m and y - m <= where[1] <= y + h + m
+        return False
+
+    def waiting_on_dialog(self, rect):
+        """Set while the bot waits on a dialog (its rect), None once it is gone."""
+        if rect is None and self.dialog_rect is not None:
+            self.dialog_grace_until = time.time() + 3.0   # moving away from it
+        self.dialog_rect = rect
 
     def _cb(self, proxy, etype, event, refcon):
         try:
@@ -325,6 +353,11 @@ class InputMonitor(threading.Thread):
                     return event
             # any other real input => pause (user is back at the keyboard)
             self.untagged_seen += 1
+            if etype != Quartz.kCGEventKeyDown and (self.dialog_rect is not None
+                                                    or time.time() < self.dialog_grace_until):
+                p = Quartz.CGEventGetLocation(event)
+                if self.answering_dialog(etype, (p.x, p.y)):
+                    return event
             if self.auto_pause and not self.ctl.paused.is_set():
                 # ignore untagged events within 40 ms of our own posts (OS echoes)
                 if time.time() - self.inputs.last_post > 0.04:

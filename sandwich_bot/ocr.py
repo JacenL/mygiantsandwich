@@ -12,6 +12,7 @@ import numpy as np
 import objc
 import Quartz
 import Vision
+from Foundation import NSData
 
 
 @dataclass(frozen=True)
@@ -47,10 +48,16 @@ _COLORSPACE = Quartz.CGColorSpaceCreateDeviceRGB()
 
 
 def _to_cgimage(img_bgr: np.ndarray):
+    """A CGImage of the pixels. The data provider owns an NSData copy, so both go
+    away with the image: a bytes-backed CGDataProviderCreateWithData (no release
+    callback) kept every image's pixels forever -- about 6 MB per full-screen read,
+    measured: +1.3 GB after 200 reads, against a flat ~250 MB this way."""
     rgba = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGBA)
     h, w = rgba.shape[:2]
-    data = rgba.tobytes()
-    provider = Quartz.CGDataProviderCreateWithData(None, data, len(data), None)
+    # alloc/init, not dataWithBytes: an autoreleased copy outlives the image unless
+    # the caller happens to drain a pool (measured: 900 MB over 40 full screens)
+    data = NSData.alloc().initWithBytes_length_(rgba.tobytes(), rgba.nbytes)
+    provider = Quartz.CGDataProviderCreateWithCFData(data)
     return Quartz.CGImageCreate(
         w, h, 8, 32, w * 4, _COLORSPACE,
         Quartz.kCGImageAlphaNoneSkipLast, provider, None, False,

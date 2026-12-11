@@ -54,6 +54,11 @@ class NoFreeMachine(Exception):
     """Holding food but no empty machine of that type could be found."""
 
 
+class ScreenBlocked(Exception):
+    """A system dialog covers the game: wait for the user to answer it (the bot
+    never does), without counting it as a failure."""
+
+
 class MachineBusy(Exception):
     """The machine walked to is running after all (its prompt says Finish Food);
     its timer, when read, is already recorded."""
@@ -147,6 +152,10 @@ class Game:
         self.S = cfg["screen"]
         self.anchor = tuple(self.S["char_anchor"])
         self.private_failures = 0
+        self._rejoins: list[float] = []            # when Roblox was last rejoined (capped per hour)
+        self._learn_later: dict[str, float] = {}   # machine -> not before (its screen went unread)
+        self._learn_walked = False                 # the last go_to_machine walked to learn a route
+        self._blocked_checked = 0.0
         self.scanned_at: dict[str, float] = {}   # floor -> time of the last timer scan
         self._home_post: float | None = None      # inputs' last_post when Home last finished
         self._lever_sig = None                     # (Prompt, text pixels) of the last 'Pull Lever' read
@@ -170,6 +179,17 @@ class Game:
         fr = snap()
         fr.roblox = before and roblox.frontmost_is_roblox()
         return fr
+
+    def check_blocked(self):
+        """Raise ScreenBlocked while a system dialog sits over the game (checked at
+        most every 2 s: it is a WindowServer question, cheap but not free)."""
+        now = time.time()
+        if now - self._blocked_checked < 2.0:
+            return
+        self._blocked_checked = now
+        owner = roblox.blocking_dialog()
+        if owner:
+            raise ScreenBlocked(owner)
 
     @staticmethod
     def is_roblox(fr: Frame) -> bool:
@@ -221,6 +241,7 @@ class Game:
     # ---------------------------------------------------------------- safety
     def guard(self, fr: Frame | None = None) -> Frame:
         """Handle purchase windows / disconnects before doing anything else."""
+        self.check_blocked()
         fr = fr or self.snap()
         if V.in_game(fr):
             return fr        # a purchase window or disconnect box always dims the HUD
@@ -338,7 +359,7 @@ class Game:
             if not roblox.frontmost_is_roblox():
                 raise NeedRecovery("could not bring Roblox to the front")
 
-    def home(self, check_view: bool = True) -> Frame:
+    def home(self, check_view: bool = True, square: bool = True) -> Frame:
         """Teleport to the lever; verified by the 'Pull Lever' prompt. The camera is
         squared on the plate, and (``check_view``) put back to the standard zoom and
         tilt if something changed them."""
@@ -367,6 +388,12 @@ class Game:
                 self.sleep(0.6)
                 fr = self.snap()
                 p = V.find_prompt(fr)
+            if not (p and p.action == "Pull Lever") and attempt == 1:
+                # still none: the camera may be looking up (the prompt is below the
+                # view then). Put the standard tilt back blind and look again
+                log.info("home: no lever prompt; resetting the tilt")
+                fr = self._set_tilt()
+                p = V.find_prompt(fr)
             if p and p.action == "Pull Lever":
                 # Home does not reset the camera: turn back what routes turned (drags
                 # add up exactly), then check it is square on the sandwich
@@ -374,12 +401,15 @@ class Game:
                     self.yaw_drag(-self._yaw_drag, fr)
                     self.sleep(0.2)
                     fr = self.snap()
-                fr = self._square_at_home(fr)
+                if square:
+                    fr = self._square_at_home(fr)
                 if check_view and self.view_off(fr):
                     fr = self.normalize_camera("zoom or tilt changed")
                 self._home_post = self.inp.last_post
                 return fr
             log.info("home: no Pull Lever prompt yet (attempt %d) %s", attempt + 1, p)
+            self._blocked_checked = 0.0
+            self.check_blocked()                 # a dialog over the lever hides its prompt
         raise NeedRecovery("Home did not reach the lever")
 
     def _square_at_home(self, fr: Frame) -> Frame:
@@ -396,7 +426,14 @@ class Game:
                 return fr
             if abs(dx) <= L.ALIGN_TOL:
                 return self.fine_yaw(fr)
-        return self.align_camera()
+        fr = self.align_camera()
+        if self._yaw_drag != 0 and not V.holding_food(fr):
+            # hands empty but the plate unreadable right after the turn (the camera
+            # still easing): one more look before settling for a rough square --
+            # live, a rough square here kept rows and route learning off
+            self.sleep(0.4)
+            fr = self.fine_yaw(self.snap())
+        return fr
 
     def invalidate_home(self):
         """The next Home teleports and checks the view again (e.g. after a pause:
@@ -411,6 +448,10 @@ class Game:
         is not read (held food can hide it): then None."""
         c = V.find_collect(fr)
         if c is None or c.h < 0.012 * fr.H:
+            # food on the pedestal hides the label: the lever's prompt tells the tilt
+            p = V.find_prompt(fr)
+            if p is not None and p.action == "Pull Lever" and abs(p.y / fr.H - L.PROMPT_Y) > 3 * L.PROMPT_Y_TOL:
+                return f"tilted (lever prompt at y={p.y / fr.H:.3f})"
             return None
         if c.h < L.COLLECT_H_MIN * fr.H:
             return f"zoomed out (label height {c.h / fr.H:.3f})"
@@ -427,33 +468,52 @@ class Game:
         self.inp.hold(["i"], L.ZOOM_IN_S)
         self.sleep(0.3)
         self._home_post = None
-        fr = self.home(check_view=False)
-        lost = 0
-        for _ in range(8):
-            c = V.find_collect(fr)
-            if c is None or c.h < 0.012 * fr.H:
-                # label out of view: tilted far up or down. Look flatter first (a
-                # top-down view hides it), then the other way
-                if lost >= 4:
-                    log.warning("camera: Collect label not found; tilt left as it is")
-                    break
-                dy = -200 if lost < 2 else 300
-                lost += 1
-            else:
-                off = c.y / fr.H - L.COLLECT_Y
-                if abs(off) <= L.COLLECT_Y_TOL:
-                    break
-                dy = max(-300.0, min(300.0, off / L.PITCH_PER_PT))
-            self.inp.right_drag(0, dy, at=L.DRAG_AT)
-            self.inp.move(self.inp.Wp * 0.5, self.inp.Hp * 0.85)
-            self.sleep(0.35)
-            fr = self.snap()
+        # tilt first: squaring the yaw needs the plate where the standard tilt puts it
+        self.home(check_view=False, square=False)
+        fr = self._set_tilt()
         fr = self.align_camera()               # tilting can shift the plate sideways a little
         c = V.find_collect(fr)
         log.info("camera: Collect label at %s", None if c is None else
                  f"({c.x / fr.W:.3f}, {c.y / fr.H:.3f}) h={c.h / fr.H:.4f}")
         self._home_post = self.inp.last_post
         return fr
+
+    def _set_tilt(self) -> Frame:
+        """The standard tilt, from any tilt: look up to the game's limit (the pitch is
+        clamped, so this is the same angle every time), down by the learned amount,
+        then fine-tune on the Collect label -- or on the 'Pull Lever' prompt when food
+        on the pedestal hides the label (live: a blind search for the label once left
+        the camera looking at the floor). The amount is learned as it is corrected."""
+        x = self.sched.learned.get("tilt_from_top_pts") or L.TILT_FROM_TOP_DEFAULT
+        self._drag_tilt(L.TILT_TOP_PTS, fast=True)
+        fr = self._drag_tilt(x, fast=True)
+        down = x
+        how = "as learned"
+        for _ in range(5):
+            c = V.find_collect(fr)
+            if c is not None and c.h >= 0.012 * fr.H:
+                off, per, tol, how = c.y / fr.H - L.COLLECT_Y, L.PITCH_PER_PT, L.COLLECT_Y_TOL, "on the Collect label"
+            else:
+                p = V.find_prompt(fr)
+                if p is None or p.action != "Pull Lever":
+                    break
+                off, per, tol, how = p.y / fr.H - L.PROMPT_Y, L.PROMPT_PER_PT, L.PROMPT_Y_TOL, "on the lever prompt"
+            if abs(off) <= tol:
+                break
+            dy = max(-400.0, min(400.0, off / per))
+            fr = self._drag_tilt(dy)
+            down += dy
+        if abs(down - x) > 15 and 600 <= down <= 2100:
+            self.sched.learned["tilt_from_top_pts"] = int(round(down))
+            self.sched.save()
+        log.info("camera: tilt %+d pt from the top (%s)", int(round(down)), how)
+        return fr
+
+    def _drag_tilt(self, dy: float, fast: bool = False) -> Frame:
+        self.inp.right_drag(0, dy, at=L.DRAG_AT, step_pts=60 if fast else 10)
+        self.inp.move(self.inp.Wp * 0.5, self.inp.Hp * 0.85)
+        self.sleep(0.3)
+        return self.snap()
 
     def _plate_x(self, fr: Frame) -> float | None:
         """Screen x (0..1) of the pedestal/plate: the Collect label, or the
@@ -637,7 +697,8 @@ class Game:
     def roll(self, wanted: set[str], max_pulls: int | None = None) -> str | None:
         """Pull the lever until a wanted target sits on the pedestal."""
         max_pulls = max_pulls or self.T["max_pulls"]
-        names = " or ".join(FOODS[k].name for k in sorted(wanted, key=lambda k: FOODS[k].priority))
+        short = [{"strudel": "Strudel"}.get(k, FOODS[k].name) for k in sorted(wanted, key=lambda k: FOODS[k].priority)]
+        names = short[0] if len(short) == 1 else ", ".join(short[:-1]) + " or " + short[-1]
         status.activity(f"Pulling the lever for {names}")
         fr = self.snap()
         p = V.find_prompt(fr)
@@ -665,6 +726,8 @@ class Game:
         roi = V.ROLL_LABEL_ROI
         last_fr = None          # latest capture: its prompt is checked before the next pull
         pulls = 0
+        blind = 0               # pulls in a row without any label read
+        reset_done = False
         t_roll = time.time()
         while pulls < max_pulls:
             if pulls and pulls % 20 == 0:
@@ -707,8 +770,10 @@ class Game:
                     continue
                 seen = lab
                 if lab.food in wanted:
-                    # never pull over a possible target: keep reading until it is confirmed
-                    deadline = max(deadline, time.time() + 1.5)
+                    # never pull over a possible target: keep reading until it is
+                    # confirmed -- but not forever (a label that never reads as sure
+                    # would otherwise hold this loop for good)
+                    deadline = min(max(deadline, time.time() + 1.5), t0 + 8.0)
                     if not lab.confident:
                         continue
                     if confirm == lab.food:
@@ -732,6 +797,20 @@ class Game:
                              f"{self._plate_x(last_fr):.3f}" if last_fr is not None and self._plate_x(last_fr) else None,
                              " ".join(trace[:6] + ["..."] + trace[-3:]))
                     roi = V.LABEL_ROI
+            blind = 0 if any_label else blind + 1
+            if blind >= 20:
+                if reset_done:
+                    # still nothing after putting the camera back: pulling on blind only
+                    # spends money and time (live: 300 pulls, twice) -- recover instead
+                    raise NeedRecovery("no lever label readable, even after a camera reset")
+                # nothing readable for a long time: the camera is probably off (a
+                # scroll, a drag): put the standard view back once
+                reset_done = True
+                blind = 0
+                log.warning("roll: no label read for 20 pulls; resetting the camera")
+                self.normalize_camera("no lever label readable")
+                roi, last_fr = V.ROLL_LABEL_ROI, None
+                continue
             if roi is V.LABEL_ROI and seen is not None and last_fr is not None:
                 x0, y0, x1, y1 = V.ROLL_LABEL_ROI      # the label is back in its usual place
                 if x0 + 0.04 < seen.cx / last_fr.W < x1 - 0.04 and y0 + 0.03 < seen.cy / last_fr.H < y1 - 0.03:
@@ -1375,6 +1454,7 @@ class Game:
         turned = self._face_row_machine(machine, k)
         if turned is None:
             return self.snap(), None
+        self._learn_walked = True
         walked, fr, p = self._walk_until_prompt(L.WALK_MAX_S)
         if p is not None and (p.action == "Insert" or _is_finish(p)) and abs(p.x / fr.W - 0.5) < 0.25:
             # Insert, or a running machine's 'Finish Food': either way the machine
@@ -1488,6 +1568,7 @@ class Game:
             k = free[0] if free else 0
             return self._route_failed(food, k, "camera not squared precisely", forget=False)
         tried: set[int] = set()
+        routes = self._routes(m)
         for _ in range(self.sched.n):
             free = [k for k in self.sched.free_machines(m) if k not in tried and k not in self.pending[m]]
             if not free:
@@ -1495,6 +1576,8 @@ class Game:
                     self.scan_row(m)              # read the row instead of guessing
                     continue
                 raise NoFreeMachine(m)
+            # a machine whose way is known first (one straight walk), else the longest free
+            free.sort(key=lambda j: 0 if (routes.get(str(j)) or {}).get("walk") else 1)
             k = free[0]
             tried.add(k)
             try:
@@ -1514,6 +1597,12 @@ class Game:
         machine by sight when the route does not end at its Insert prompt."""
         m = food.machine
         status.activity(f"Taking {food.name} to {machine_label(m, k)}", target=(m, k))
+        if not (self._routes(m).get(str(k)) or {}).get("walk"):
+            # no way there learned yet (routes are learned empty-handed, while idle):
+            # from beside the row, find a free one by sight; the row is read again
+            # afterwards. Not the machine's fault: its route can still be learned
+            self.to_hub(m)
+            return self._route_failed(food, k, "no route learned yet", forget=False)
         fr, p = self.go_to_machine(m, k)
         if p is not None and _is_finish(p):
             # running after all: read its timer (right ahead, close up) and move on
@@ -1565,8 +1654,8 @@ class Game:
         never replayed twice), deliver by sight from here, and read the row again
         later (which machine got the food is then not certain)."""
         m = food.machine
-        if forget:
-            self._routes(m).pop(str(k), None)
+        if forget and self._routes(m).pop(str(k), None) is not None:
+            # only a route that existed can fail (two failures: not learned again)
             fails = self.sched.learned.setdefault("route_fails", {})
             fails[f"{m}{k}"] = fails.get(f"{m}{k}", 0) + 1
             self.sched.save()
@@ -1596,10 +1685,25 @@ class Game:
                     continue
                 if r is None or r - now < 120:
                     continue                    # free (no prompt without food) or about to be
+                if now < self._learn_later.get(f"{m}{k}", 0):
+                    continue
                 log.info("idle: learning the route to %s %d (running, %d min left)", m, k + 1, (r - now) // 60)
                 status.activity(f"Learning the way to {machine_label(m, k)}", target=(m, k))
+                self.home()
+                if not self.yaw_precise():
+                    # not the route's fault (and live, counting it switched learning off
+                    # for every machine within seconds): try again at the next idle moment
+                    log.info("idle: camera not squared precisely; routes are learned later")
+                    return False
+                self._learn_walked = False
                 fr, p = self.go_to_machine(m, k)
-                if str(k) not in routes:
+                if str(k) not in routes and not self._learn_walked:
+                    # never walked: its screen was not read from the hub (a moment's
+                    # misread; live, the next try worked). Not the route's fault, so not
+                    # counted -- but not tried again at once either (never a loop)
+                    self._learn_later[f"{m}{k}"] = time.time() + 600
+                    log.info("idle: %s %d not faced from the hub; trying again in 10 min", m, k + 1)
+                elif str(k) not in routes:
                     fails[f"{m}{k}"] = fails.get(f"{m}{k}", 0) + 1
                     self.sched.learned["route_fails"] = fails
                     self.sched.save()
@@ -1749,6 +1853,10 @@ class Game:
 
     def recover(self, why: str) -> None:
         """Get back to a known state: in game, at the lever."""
+        # a dialog over the screen hides the game (a Reconnect button too): never
+        # recover -- or worse, rejoin -- around it; the bot waits for it instead
+        self._blocked_checked = 0.0
+        self.check_blocked()
         log.warning("recovering: %s", why)
         status.activity("Getting back into the game", detail=why)
         fr = self.snap()
@@ -1786,6 +1894,14 @@ class Game:
         self.rejoin()
 
     def rejoin(self) -> None:
+        self._blocked_checked = 0.0
+        self.check_blocked()                       # never quit Roblox under a dialog
+        # a rejoin quits Roblox: never over and over (at most 4 an hour)
+        now = time.time()
+        self._rejoins = [t for t in self._rejoins if now - t < 3600]
+        if len(self._rejoins) >= 4:
+            raise NeedRecovery("rejoined 4 times within the hour; not again for now")
+        self._rejoins.append(now)
         link = self.env.get("ROBLOX_SERVER_LINK", "")
         private = roblox.deep_link_private(link) if link else None
         use_public = private is None or self.private_failures >= 3

@@ -62,3 +62,17 @@ ROW_MIN_H = 0.010                    # shorter text is a far-away plot's screen
 WALK_MAX_S = 3.5                     # learning: give up when no prompt shows by then
 WALK_EXTRA_S = 0.12                  # keep walking this long after the prompt first shows
 CENTER_TOL = 0.025                   # machine screen this close to the middle counts as faced
+
+# Tilt reset without seeing anything: the game stops the camera at a fixed angle
+# when it looks up (its pitch is clamped), so a long drag up lands at the same tilt
+# from anywhere, and the standard tilt is a fixed drag down from there. Measured
+# live (tools/probe_tilt_sweep.py): the whole pitch range is ~2100 pt; the 'Pull
+# Lever' prompt shows from ~600 pt down and moves 0.000214 screen heights per pt;
+# the standard view (Collect label at COLLECT_Y) is ~1282 pt down from the top.
+TILT_TOP_PTS = -3000          # more than the whole pitch range: always reaches the clamp
+TILT_FROM_TOP_DEFAULT = 1282  # until learned (learned["tilt_from_top_pts"])
+# the lever's prompt as the tilt reference at Home when food on the pedestal hides
+# the Collect label (fixtures: y 0.537-0.543 in the standard view)
+PROMPT_Y = 0.540
+PROMPT_Y_TOL = 0.005
+PROMPT_PER_PT = 0.000214

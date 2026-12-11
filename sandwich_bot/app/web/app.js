@@ -80,7 +80,7 @@
     $("#ic-play").classList.toggle("off", playing || ph === "stopping");
     $("#ic-pause").classList.toggle("off", !playing);
     const chip = $("#hero-chip");
-    chip.className = `chip ${ph}`;
+    chip.className = `chip ${(ph === "starting" || ph === "running") && status.blocked ? "paused" : ph}`;
     chip.querySelector(".dot").classList.toggle("pulse", ph === "running");
     let chipT, title, sub, acts = [];
     const missing = missingPerms();
@@ -104,6 +104,11 @@
       title = `${chipT} in <span class="num" id="hero-cd">${Math.max(0, Math.ceil(b.countdown.end - SW.now()))}</span>…`;
       sub = what === "restart" ? "The bot quit unexpectedly; it starts again in a moment." : "Let go of the mouse and keyboard. Roblox comes to the front.";
       acts.push(`<button class="btn" data-action="cancel">${ICON.x}Cancel</button>`);
+    } else if ((ph === "starting" || ph === "running") && status.blocked) {
+      chipT = "Waiting";
+      title = "A macOS dialog is in the way";
+      sub = "A system dialog is covering Roblox. Answer it yourself (Sandwicher never does). Clicking it does not pause the bot: it carries on by itself.";
+      acts.push(`<button class="btn danger" data-action="stop">${ICON.stop}Stop</button>`);
     } else if (ph === "starting" || ph === "running") {
       chipT = ph === "starting" ? "Starting" : "Running";
       title = ph === "starting" ? "Getting ready" : "Keeping your machines cooking";
@@ -448,11 +453,26 @@
     const b = S.bot;
     let html = "";
     if (b.exit && b.exit.error && b.phase === "idle") {
-      html = `<div class="banner err"><span class="bi">${ICON.alert}</span><div><div class="bt">The bot could not start</div><div class="bs">${SW.esc(b.exit.text || "")}</div></div><button class="btn sm" data-action="setup">Open setup</button></div>`;
+      const e = b.exit.error;
+      const setupErr = e === "input_monitoring" || e === "screen_recording";
+      const title = setupErr ? "The bot could not start" : e === "stuck" ? "Stopped to be safe" :
+        e === "memory" ? "Stopped: memory" : "The bot stopped";
+      const btn = setupErr ? `<button class="btn sm" data-action="setup">Open setup</button>`
+        : `<button class="btn sm" data-goto="activity">See what happened</button>`;
+      html = `<div class="banner err"><span class="bi">${ICON.alert}</span><div><div class="bt">${title}</div><div class="bs">${SW.esc(b.exit.text || "")}</div></div>${btn}</div>`;
     } else if (miss.length) {
       html = `<div class="banner"><span class="bi">${ICON.lock}</span><div><div class="bt">Finish setting up Sandwicher</div><div class="bs">${3 - miss.length} of 3 permissions allowed. Each one takes a few seconds.</div></div><button class="btn sm primary" data-action="setup">Continue setup</button></div>`;
     }
     if (slot.innerHTML !== html) slot.innerHTML = html;
+  }
+
+  function renderHealth() {
+    const h = S.health || {};
+    const parts = [];
+    if (h.bot_mb != null) parts.push(`bot ${h.bot_mb} MB`);
+    if (h.free_pct != null) parts.push(`Mac ${h.free_pct}% free`);
+    if (h.swap_mb) parts.push(`swap ${(h.swap_mb / 1024).toFixed(1)} GB`);
+    set($("#mem-line"), parts.length ? parts.join(" · ") : "—");
   }
 
   // ================================================================ settings
@@ -684,7 +704,7 @@
 
   // ============================================================= messages
   function renderAll() {
-    renderSettings(); renderHero(); renderNow(); renderStats(); renderMachines(); renderChecks(); renderBanner();
+    renderSettings(); renderHero(); renderNow(); renderStats(); renderMachines(); renderChecks(); renderBanner(); renderHealth();
   }
   SW.on("init", () => {
     renderAll(); renderTimeline(); renderLogs();
@@ -697,6 +717,7 @@
   SW.on("perms", () => { renderChecks(); renderHero(); renderBanner(); if (step === 1) showStep(1); });
   SW.on("roblox", () => { renderChecks(); renderHero(); });
   SW.on("tap", () => renderChecks());
+  SW.on("health", () => renderHealth());
   SW.on("settings", () => { renderSettings(); renderChecks(); renderHero(); });
   SW.on("timeline", (e) => addTimeline(e));
   SW.on("logs", (list) => addLogs(list));

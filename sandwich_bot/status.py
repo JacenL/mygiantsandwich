@@ -39,7 +39,8 @@ class Status:
             fd = int(v) if v.isdigit() else None
         self.fd = fd
         self.fields: dict = {"state": "starting", "activity": "Starting up", "detail": "",
-                             "target": None, "wait_until": None, "pause_reason": "", "balance": None}
+                             "target": None, "wait_until": None, "pause_reason": "", "balance": None,
+                             "blocked": None}
         self.sched = None
         self.game = None
         self._q: queue.Queue = queue.Queue(maxsize=400)

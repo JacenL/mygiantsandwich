@@ -4,6 +4,7 @@ from __future__ import annotations
 import time
 
 import numpy as np
+import objc
 import Quartz
 
 from .ocr import TextBox, ocr
@@ -21,20 +22,21 @@ def grab() -> np.ndarray:
     Needs the Screen Recording permission for the app running Python; without
     it macOS returns only the desktop wallpaper (no windows).
     """
-    img = Quartz.CGWindowListCreateImage(
-        Quartz.CGRectInfinite,
-        Quartz.kCGWindowListOptionOnScreenOnly,
-        Quartz.kCGNullWindowID,
-        Quartz.kCGWindowImageDefault,
-    )
-    if img is None:
-        raise RuntimeError("screen capture failed (Screen Recording permission?)")
-    w = Quartz.CGImageGetWidth(img)
-    h = Quartz.CGImageGetHeight(img)
-    bpr = Quartz.CGImageGetBytesPerRow(img)
-    data = Quartz.CGDataProviderCopyData(Quartz.CGImageGetDataProvider(img))
-    arr = np.frombuffer(data, dtype=np.uint8).reshape(h, bpr // 4, 4)[:, :w, :3]
-    return np.ascontiguousarray(arr)
+    with objc.autorelease_pool():           # nothing of a capture outlives it
+        img = Quartz.CGWindowListCreateImage(
+            Quartz.CGRectInfinite,
+            Quartz.kCGWindowListOptionOnScreenOnly,
+            Quartz.kCGNullWindowID,
+            Quartz.kCGWindowImageDefault,
+        )
+        if img is None:
+            raise RuntimeError("screen capture failed (Screen Recording permission?)")
+        w = Quartz.CGImageGetWidth(img)
+        h = Quartz.CGImageGetHeight(img)
+        bpr = Quartz.CGImageGetBytesPerRow(img)
+        data = Quartz.CGDataProviderCopyData(Quartz.CGImageGetDataProvider(img))
+        arr = np.frombuffer(data, dtype=np.uint8).reshape(h, bpr // 4, 4)[:, :w, :3]
+        return np.ascontiguousarray(arr)
 
 
 class Frame:

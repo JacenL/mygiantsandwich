@@ -9,27 +9,60 @@ Control+Option+P (or fn+F8) pause/resume, Control+Option+Q (or fn+F9) quit.\nTou
 from __future__ import annotations
 
 import argparse
+import collections
 import logging
 import logging.handlers
 import os
 import subprocess
 import sys
+import threading
 import time
 import traceback
 
+import objc
+
 from . import config, console, roblox
 from . import settings as app_settings
-from . import status
+from . import status, sysmon
 from . import vision as V
 from .capture import screen_points, snap
 from .config import DATA, FOODS
-from .game import Game, NeedRecovery, NoFreeMachine
+from .game import Game, NeedRecovery, NoFreeMachine, ScreenBlocked
 from .inputs import Controller, InputMonitor, Inputs, NotFocused, Paused, Stopped
 from .notify import notify
 from .rescue import Rescue
 from .scheduler import Scheduler
 
 log = logging.getLogger("bot")
+
+# exit codes: the app's restart policy reads them
+EXIT_OK = 0          # stopped by the user, or finished
+EXIT_SETUP = 2       # a permission is missing: nothing a restart would fix
+EXIT_MEMORY = 3      # stopped itself, using too much memory: a fresh start fixes it
+EXIT_STUCK = 4       # stopped itself, repeating or failing over and over: needs a person
+
+
+class RunawayGuard:
+    """Real steps take seconds to minutes (a trip, a wait, a row read). Twenty within
+    a minute means something repeats without getting anywhere -- live, a re-read that
+    could not succeed ran every 4 s, and route learning burned through every machine
+    in 5 s. Each such burst slows the bot down for longer; the fifth stops it."""
+
+    def __init__(self, window: int = 20, span_s: float = 60.0, max_spins: int = 5, calm_s: float = 900.0):
+        self.recent: collections.deque = collections.deque(maxlen=window)
+        self.span_s, self.max_spins, self.calm_s = span_s, max_spins, calm_s
+        self.spins, self.last_spin = 0, 0.0
+
+    def step(self, now: float) -> float:
+        """Record a finished step: 0 (fine), seconds to slow down, or -1 (stop)."""
+        self.recent.append(now)
+        if len(self.recent) == self.recent.maxlen and now - self.recent[0] < self.span_s:
+            self.recent.clear()
+            self.spins, self.last_spin = self.spins + 1, now
+            return -1 if self.spins >= self.max_spins else 15.0 * self.spins
+        if self.spins and now - self.last_spin > self.calm_s:
+            self.spins = 0
+        return 0
 
 
 def setup_logging(verbose: bool) -> None:
@@ -80,6 +113,8 @@ class Bot:
             self.monitor.touch_reason = "you used the mouse or keyboard"
         self.status.bind(self.sched, self.game)
         self.failures = 0
+        self.not_focused = 0            # Roblox would not come to the front, in a row
+        self.exit_code = EXIT_OK
         self.held_failures = 0          # times the held food's machine was not found free
         self.started_up = False
         self.last_safety = 0.0
@@ -373,9 +408,14 @@ class Bot:
         misread or a delivery that went to a neighbour shows up within minutes
         instead of leaving a machine idle for an hour."""
         g = self.game
+        retry = self.__dict__.setdefault("_recheck_retry", {})
         for m in ("toaster", "pan"):
-            if g.row_expected(m) is not None and now - g.scanned_at.get(m, 0) > self.T["row_recheck_s"]:
-                g.scan_row(m)
+            if g.row_expected(m) is not None and now - g.scanned_at.get(m, 0) > self.T["row_recheck_s"] \
+                    and now >= retry.get(m, 0):
+                if g.scan_row(m) is None:
+                    # unreadable now (held food hides the plate the camera is squared
+                    # on): not again at once -- live, this looped every 4 s
+                    retry[m] = now + 300
                 return True
         return False
 
@@ -396,8 +436,9 @@ class Bot:
             console.start(self.ctl, source="Sandwicher", on_status=self.status.emit)
         if not self.preflight():
             self.status.set(state="stopped")
-            return 2
+            return EXIT_SETUP
         caf = subprocess.Popen(["caffeinate", "-dimsu", "-w", str(os.getpid())])
+        threading.Thread(target=self._watch_memory, daemon=True, name="memory").start()
         if not self.args.app:
             console.start(self.ctl)
             print("\nRunning. " + console.HELP + "\n(also: Control+Option+P pause/resume, Control+Option+Q quit)\n")
@@ -412,23 +453,42 @@ class Bot:
                 self.inp.release_all()
                 caf.terminate()
             return 0
+        guard = RunawayGuard()
         try:
             while True:
                 if roblox.screen_locked() and not self._wait_unlocked():
                     break
                 try:
-                    self.step()
+                    with objc.autorelease_pool():  # nothing Cocoa hands back outlives a step
+                        self.step()
                     self.failures = 0
+                    self.not_focused = 0
                 except Paused:
                     if not self._wait_while_paused():
                         break
+                    continue                     # a pause is not a step
                 except Stopped as e:
                     log.warning("stopping: %s", e)
                     break
+                except ScreenBlocked as e:
+                    if not self._wait_unblocked(str(e)):
+                        break
+                    continue                     # waiting on the user is not a step
                 except NotFocused:
                     self.inp.release_all()
-                    roblox.focus()
-                    time.sleep(1)
+                    owner = roblox.blocking_dialog()
+                    if owner:                    # a dialog took the focus: the same wait
+                        if not self._wait_unblocked(owner):
+                            break
+                        continue
+                    self.not_focused += 1
+                    if self.not_focused >= 10:
+                        # never looping on it: after ~a minute, the usual recovery
+                        self.not_focused = 0
+                        self._safe_recover("Roblox would not come to the front")
+                    else:
+                        roblox.focus()
+                        time.sleep(1)
                 except NoFreeMachine as e:
                     machine = str(e)
                     # holding food blocks everything else: look again soon
@@ -449,6 +509,14 @@ class Bot:
                     self._safe_recover(f"error: {e}")
                 if self.ctl.stopped.is_set():
                     break
+                act = guard.step(time.time())
+                if act < 0:
+                    self._stop_stuck("it kept repeating the same steps without getting anywhere")
+                    break
+                if act > 0:
+                    log.warning("runaway guard: 20 steps in under a minute; slowing down %ds", act)
+                    self.status.activity("Slowing down: the same steps kept repeating")
+                    self._nap(act)
         finally:
             self.inp.release_all()
             caf.terminate()
@@ -458,7 +526,36 @@ class Bot:
                 self.status.set(state="stopped", activity="Stopped", target=None, wait_until=None)
             else:
                 notify(f"Sandwich bot stopped: {self.ctl.reason or 'exit'}")
-        return 0
+        return self.exit_code
+
+    def _watch_memory(self):
+        """Every 10 s, the bot's own memory footprint. Over the limit it stops itself
+        (the app starts a fresh one): a leak can never grow until macOS has to step in
+        (live, before this: 2.3 GB in 80 s, killed by the system, the Mac struggling)."""
+        limit = float(self.cfg.get("memory_limit_mb", 1500))
+        while not self.ctl.stopped.is_set():
+            mb = sysmon.footprint_mb()
+            if mb is not None:
+                self.status.set(mem_mb=int(round(mb / 10.0)) * 10)
+                if mb > limit:
+                    log.error("memory: %.0f MB is over the %.0f MB limit; stopping to start fresh", mb, limit)
+                    self.exit_code = EXIT_MEMORY
+                    self.ctl.stop(f"using too much memory ({mb:.0f} MB); starting fresh")
+                    return
+            time.sleep(10)
+
+    def _stop_stuck(self, why: str):
+        """Stop for good and say why: a person should look (never loops on)."""
+        log.error("stopping to be safe: %s", why)
+        self.exit_code = EXIT_STUCK
+        self.ctl.stop(why)
+        notify(f"Sandwicher stopped to be safe: {why}. Check Roblox, then press Start.")
+
+    def _nap(self, seconds: float):
+        """Sleep that a stop cuts short."""
+        end = time.time() + seconds
+        while time.time() < end and not self.ctl.stopped.is_set():
+            time.sleep(min(0.25, max(0.0, end - time.time())))
 
     def _wait_while_paused(self) -> bool:
         """Block while paused. Returns False if the bot was stopped meanwhile."""
@@ -488,9 +585,42 @@ class Bot:
             time.sleep(2)
         log.info("unlocked: back to Roblox")
         time.sleep(1.5)
-        roblox.focus()
+        if not self.ctl.paused.is_set():      # the user took over meanwhile: theirs until resumed
+            roblox.focus()
         self.game.last_input_time = time.time()
         self.game.invalidate_home()          # the camera may have been moved meanwhile
+        return True
+
+    def _wait_unblocked(self, owner: str) -> bool:
+        """A system dialog covers the game. It is the user's to answer (permissions,
+        alerts): never click it, never 'recover' around it -- wait, say so once, and
+        carry on when it is gone. False if the bot was stopped meanwhile."""
+        self.inp.release_all()
+        log.warning("a dialog (%s) covers Roblox: waiting until it is answered", owner)
+        self.status.set(blocked=owner)
+        self.status.activity("Waiting: a macOS dialog is covering Roblox",
+                             detail="Answer it yourself: clicking it does not pause the bot, and it carries on by itself.")
+        notify("A macOS dialog is covering Roblox. Answer it, and Sandwicher carries on by itself.")
+        try:
+            while True:
+                found = roblox.blocking_dialog(with_rect=True)
+                if not found:
+                    break
+                # reaching for it and clicking it is not 'the user took over'
+                # (live: clicking Allow paused the bot, which had promised to carry on)
+                self.monitor.waiting_on_dialog(found[1] if isinstance(found, tuple) else None)
+                if self.ctl.stopped.is_set():
+                    return False
+                time.sleep(1.5)
+        finally:
+            self.monitor.waiting_on_dialog(None)
+            self.status.set(blocked=None)
+        log.info("the dialog is gone: carrying on")
+        time.sleep(1.0)
+        if not self.ctl.paused.is_set():      # the user took over meanwhile: theirs until resumed
+            roblox.focus()
+        self.game.last_input_time = time.time()
+        self.game.invalidate_home()
         return True
 
     def _safe_recover(self, why: str):
@@ -501,13 +631,21 @@ class Bot:
             self._wait_while_paused()
         except Stopped:
             pass
+        except ScreenBlocked as e:
+            self._wait_unblocked(str(e))
 
     def _recover(self, why: str):
         if roblox.screen_locked():
             return                          # the main loop waits for the unlock
+        owner = roblox.blocking_dialog()
+        if owner:
+            raise ScreenBlocked(owner)      # waited for, not recovered from
         self.failures += 1
         self.sched.count("failures")
         self.inp.release_all()
+        if self.failures >= 15:
+            self._stop_stuck(f"it could not get back on track after {self.failures} tries ({why})")
+            return
         self.status.activity("Getting back on track", detail=why)
         self.status.event("recover", text=why)
         try:
@@ -519,20 +657,25 @@ class Bot:
                 if res:
                     self._apply_rescue(res[0])
                     return
+            if self.failures == 8:
+                notify(f"Sandwicher is struggling ({why}); still trying. It stops after 15 tries in a row.")
             if self.failures >= 8:
-                notify(f"Bot is struggling ({why}); still retrying. Check logs/bot.log.")
-                time.sleep(30)
-            self.game.recover(why)
-        except (Paused, Stopped):
+                self._nap(30)
+            try:
+                self.game.recover(why)
+            except ScreenBlocked:
+                self.failures -= 1          # a dialog in the way is not the bot failing
+                raise
+        except (Paused, Stopped, ScreenBlocked):
             raise
         except NeedRecovery as e:
             log.warning("recovery failed: %s", e)
-            time.sleep(min(60, 5 * self.failures))
+            self._nap(min(60, 5 * self.failures))
         except NotFocused:
             roblox.focus()
         except Exception:
             log.error("recovery crashed:\n%s", traceback.format_exc())
-            time.sleep(10)
+            self._nap(10)
 
     def _apply_rescue(self, action: str):
         g = self.game

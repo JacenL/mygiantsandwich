@@ -37,8 +37,10 @@
     const b = S.bot, ph = b.phase, st = S.status || {};
     const ov = $("#ov");
     ov.dataset.phase = ph;
-    const pillT = { idle: "Stopped", countdown: (b.countdown && b.countdown.action === "resume") ? "Resuming" : "Starting",
+    const blocked = (ph === "running" || ph === "starting") && st.blocked;
+    const pillT = blocked ? "Waiting" : { idle: "Stopped", countdown: (b.countdown && b.countdown.action === "resume") ? "Resuming" : "Starting",
       starting: "Starting", running: "Running", paused: "Paused", stopping: "Stopping" }[ph] || "";
+    ov.dataset.blocked = blocked ? "1" : "";
     set($("#pill-t"), pillT);
     set($("#slim-t"), pillT);
     $("#pill .dot").classList.toggle("pulse", ph === "running");

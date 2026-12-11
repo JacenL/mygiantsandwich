@@ -60,6 +60,10 @@ class BotProcess:
     def running(self) -> bool:
         return self.proc is not None and self.proc.poll() is None
 
+    @property
+    def pid(self) -> int | None:
+        return self.proc.pid if self.proc is not None else None
+
     def start(self, flags: list[str]) -> bool:
         if self.running:
             return False

@@ -55,6 +55,8 @@ FOOD_BY_MACHINE = {f.machine: f for f in FOODS.values()}
 
 DEFAULTS: dict = {
     "machines_per_type": 5,
+    # the bot stops itself above this memory footprint (the app starts a fresh one)
+    "memory_limit_mb": 1500,
     # ---------------------------------------------------------------- screen
     "screen": {
         # Roblox GUI buttons (top bar)

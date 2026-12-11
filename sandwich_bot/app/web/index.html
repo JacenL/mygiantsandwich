@@ -198,6 +198,8 @@
               <div class="sc"><button class="btn sm" data-action="test-dry"><i data-ic="lever"></i>Start lever test</button></div></div>
             <div class="srow"><div class="sl"><div class="st">Detailed log</div><div class="sd">More detail in the log, for troubleshooting.</div></div>
               <div class="sc"><button class="switch" data-set="verbose"></button></div></div>
+            <div class="srow"><div class="sl"><div class="st">Memory</div><div class="sd">The bot restarts itself fresh above 1.5 GB, and Sandwicher stops it if it keeps happening.</div></div>
+              <div class="sc"><span class="mono" style="color:var(--muted);font-size:12px" id="mem-line">—</span></div></div>
             <div class="srow"><div class="sl"><div class="st">Data folder</div><div class="sd" id="data-dir">Timers, settings, logs and debug images.</div></div>
               <div class="sc"><button class="btn sm" data-action="open-data"><i data-ic="folder"></i>Show in Finder</button></div></div>
             <div class="srow"><div class="sl"><div class="st">Forget learned routes and camera calibration</div><div class="sd">The bot re-learns them as it plays. Use this if it keeps walking to the wrong machine.</div></div>
@@ -351,7 +353,9 @@
           <li><b>Disconnected:</b> it clicks Reconnect.</li>
           <li><b>Roblox closed or stuck:</b> it rejoins your private server with the link from Settings. After 3 failed tries it joins a public server and lets you know.</li>
           <li><b>Lost its way:</b> it teleports home, resets the camera and reads the machines again.</li>
-          <li><b>The bot itself quit:</b> Sandwicher restarts it (if Auto-restart is on).</li>
+          <li><b>The bot itself quit:</b> Sandwicher restarts it (if Auto-restart is on), a few times at most and waiting longer each time. It never restarts it while your Mac is short of memory.</li>
+          <li><b>A macOS dialog over the game</b> (for example, macOS asking again about screen recording): it never answers it. It waits, shows <b>Waiting</b> and notifies you. Answer it yourself: clicking the dialog does not pause the bot, and it carries on by itself.</li>
+          <li><b>Never in a loop:</b> if something keeps failing, it slows down, then stops and tells you instead of trying forever.</li>
           <li><b>Claude (optional):</b> after 3 failed recoveries in a row, a screenshot of the game goes to Claude, which picks one action from a fixed, safe list (press Home, turn, step, close a purchase window with its X, reconnect, rejoin, wait, or stop and alert you). Uses your own API key; spending is capped at $1 a day.</li>
         </ul>
       </section>
@@ -359,6 +363,8 @@
       <section class="g-sec faq" id="g-trouble" data-ic="alert" data-title="Troubleshooting">
         <h2><span class="gi"><i data-ic="alert"></i></span>Troubleshooting</h2>
         <details><summary><i data-ic="chevron"></i>The bot keeps pausing by itself</summary><p>Something is sending real mouse or keyboard input: a bumped trackpad, a wireless mouse, or another app. Keep hands off, or turn off <b>Pause when I touch the mouse or keyboard</b> and use the hotkeys instead.</p></details>
+        <details><summary><i data-ic="chevron"></i>A macOS dialog covers the game</summary><p>Only you can answer it; the bot never does. While it is up the bot waits, and the overlay shows <b>Waiting</b>. Answer it (for screen recording, choose <b>Allow</b>) and the bot carries on by itself: clicking the dialog does not count as taking over.</p></details>
+        <details><summary><i data-ic="chevron"></i>It stopped and says "Stopped to be safe"</summary><p>Something kept failing, so it stopped instead of repeating it. <b>See what happened</b> shows why. Fix what is on screen (for example, rejoin the game or set the camera mode back to Classic), then press Start.</p></details>
         <details><summary><i data-ic="chevron"></i>A permission is on but still shows as missing</summary><p>Quit and reopen Sandwicher (the setup window has a <b>Relaunch</b> button). If it still shows as missing, switch Sandwicher off and on again in System Settings. After an update, macOS may need you to allow it again.</p></details>
         <details><summary><i data-ic="chevron"></i>Pressing Start does nothing, or it says it cannot see the screen</summary><p>Check the <b>Ready check</b> on the dashboard. Screen Recording must be on, the Mac must be unlocked, and Roblox must be open in the game.</p></details>
         <details><summary><i data-ic="chevron"></i>Machines show "?"</summary><p>The bot has not read them yet. It reads each row at the start and looks again before buying food for those machines. If they stay "?", check the camera mode is Classic and nothing covers the game.</p></details>

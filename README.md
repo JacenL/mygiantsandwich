@@ -43,7 +43,7 @@ It only looks at the screen (screenshots kept in memory, Apple's built-in text r
 
 - **Standard camera:** at startup, after a pause and whenever the view looks different, it resets the camera:
   - zoom all the way in with I (the game stops at a fixed distance);
-  - tilt with a mouse drag until the plate's Collect label is at its usual height;
+  - tilt: look all the way up (the game stops the camera there, so it is the same angle every time), then down by a measured amount, fine-tuned on the plate's Collect label (or on the lever's prompt when food on the plate hides the label);
   - square the yaw on the plate to under a degree with small drags.
 
   Every screen position the bot uses is measured in this view (`sandwich_bot/layout.py`). If Roblox is in a window, the bot switches it to full screen.
@@ -73,6 +73,14 @@ It only looks at the screen (screenshots kept in memory, Apple's built-in text r
 - **Insert:** pressed only where the machine glows for the food in hand. Roblox shows "Insert" at every empty machine, even ones that cannot take that food.
 - **The overlay:** macOS leaves it out of every screenshot, and it only takes clicks from the user's own pointer.
 - **A locked Mac:** the bot waits for the unlock instead of trying to "recover".
+- **macOS dialogs** (for example the periodic screen-recording re-confirmation) are yours to answer. The bot never clicks them. It waits, tells you, and carries on once you have answered. Clicking the dialog it waits on does not count as taking over.
+- **Never a runaway:**
+  - The bot slows down and then stops if it repeats the same steps quickly.
+  - It stops after 15 failed recoveries in a row.
+  - It rejoins at most 4 times an hour.
+  - It restarts itself fresh if it ever uses more than 1.5 GB of memory.
+  - The app restarts a crashed bot at most 3 times in 30 minutes, with growing pauses, and never while the Mac is short of memory.
+  - Whenever it stops itself, you get a notification saying why.
 
 ## Recovery
 

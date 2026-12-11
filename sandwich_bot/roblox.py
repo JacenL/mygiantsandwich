@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
+import signal
 import subprocess
 import time
 from urllib.parse import parse_qs, urlparse
 
+import objc
 import Quartz
 from AppKit import NSRunningApplication
 
@@ -14,8 +17,9 @@ log = logging.getLogger("bot.roblox")
 
 
 def is_running() -> bool:
-    r = subprocess.run(["pgrep", "-x", "RobloxPlayer"], capture_output=True)
-    return r.returncode == 0
+    """Asked of LaunchServices, not the process table: live, a process stuck while
+    exiting made every pgrep/ps on the Mac hang (the bot would have hung with it)."""
+    return _pid() is not None
 
 
 ROBLOX_BUNDLE = "com.roblox.RobloxPlayer"
@@ -26,9 +30,11 @@ ROBLOX_BUNDLE = "com.roblox.RobloxPlayer"
 
 
 def frontmost_is_roblox() -> bool:
-    """Is Roblox the active app right now?"""
-    apps = NSRunningApplication.runningApplicationsWithBundleIdentifier_(ROBLOX_BUNDLE)
-    return any(bool(a.isActive()) for a in apps or [])
+    """Is Roblox the active app right now? (In an autorelease pool: called twice per
+    screenshot, the answers piled up otherwise, ~0.3 MB per 1000 calls.)"""
+    with objc.autorelease_pool():
+        apps = NSRunningApplication.runningApplicationsWithBundleIdentifier_(ROBLOX_BUNDLE)
+        return any(bool(a.isActive()) for a in apps or [])
 
 
 def screen_locked() -> bool:
@@ -47,10 +53,11 @@ def activate() -> None:
 
 
 def _pid() -> int | None:
-    apps = NSRunningApplication.runningApplicationsWithBundleIdentifier_(ROBLOX_BUNDLE)
-    for a in apps or []:
-        if not a.isTerminated():
-            return int(a.processIdentifier())
+    with objc.autorelease_pool():
+        apps = NSRunningApplication.runningApplicationsWithBundleIdentifier_(ROBLOX_BUNDLE)
+        for a in apps or []:
+            if not a.isTerminated():
+                return int(a.processIdentifier())
     return None
 
 
@@ -65,6 +72,7 @@ def _main_window():
     except ImportError:          # pragma: no cover -- part of requirements.txt
         return None
     app = AS.AXUIElementCreateApplication(pid)
+    AS.AXUIElementSetMessagingTimeout(app, 0.5)      # a hung Roblox must not hang us
     for attr in ("AXMainWindow", "AXFocusedWindow"):
         err, w = AS.AXUIElementCopyAttributeValue(app, attr, None)
         if err == 0 and w is not None:
@@ -111,6 +119,46 @@ def window_info() -> dict:
     running = _pid() is not None
     return {"running": running, "front": running and frontmost_is_roblox(),
             "fullscreen": is_fullscreen() if running else None}
+
+
+# system agents that put up dialogs (permission re-confirmations, alerts) in floating
+# windows that do not take Roblox's place as the active app
+_DIALOG_OWNERS = {"UserNotificationCenter", "SecurityAgent", "CoreServicesUIAgent",
+                  "universalAccessAuthWarn", "UserNotificationCenterService", "Captive Network Assistant"}
+_NEVER_BLOCKERS = {"Roblox", "RobloxPlayer", "Sandwicher", "Window Server", "Dock", "Python", "python3"}
+
+
+def blocking_dialog(screen_w: float | None = None, screen_h: float | None = None,
+                    with_rect: bool = False):
+    """A system dialog (or another app's floating window) over the middle of the
+    screen: the bot cannot see or reach the game under it, and must not answer it.
+    Returns its owner's name, or None; with ``with_rect``, (owner, (x, y, w, h)) in
+    screen points. (Live: macOS's screen-recording re-confirmation sat over the
+    lever, and the bot retried Home over and over.)"""
+    if screen_w is None or screen_h is None:
+        b = Quartz.CGDisplayBounds(Quartz.CGMainDisplayID())
+        screen_w, screen_h = float(b.size.width), float(b.size.height)
+    with objc.autorelease_pool():
+        wins = Quartz.CGWindowListCopyWindowInfo(
+            Quartz.kCGWindowListOptionOnScreenOnly | Quartz.kCGWindowListExcludeDesktopElements,
+            Quartz.kCGNullWindowID) or []
+        for w in wins:
+            owner = str(w.get("kCGWindowOwnerName") or "")
+            if owner in _NEVER_BLOCKERS:
+                continue
+            layer = int(w.get("kCGWindowLayer", 0) or 0)
+            if float(w.get("kCGWindowAlpha", 1.0) or 0.0) < 0.1:
+                continue
+            bd = w.get("kCGWindowBounds") or {}
+            x, y, bw, bh = (float(bd.get(k, 0)) for k in ("X", "Y", "Width", "Height"))
+            if bw < 120 or bh < 80:
+                continue                     # a status item or a sliver, not a dialog
+            cx, cy = x + bw / 2, y + bh / 2
+            central = 0.15 * screen_w < cx < 0.85 * screen_w and 0.12 * screen_h < cy < 0.9 * screen_h
+            if central and (owner in _DIALOG_OWNERS or 0 < layer < 24):
+                owner = owner or "a system dialog"
+                return (owner, (x, y, bw, bh)) if with_rect else owner
+    return None
 
 
 def front_app():
@@ -177,8 +225,6 @@ def leave() -> None:
 def quit_app() -> None:
     """Quit Roblox (a polite SIGTERM, then forced). No Apple Events: those would
     need a 'control Roblox' permission."""
-    import os
-    import signal
     pid = _pid()
     if pid is not None:
         try:
@@ -188,8 +234,12 @@ def quit_app() -> None:
         end = time.time() + 5
         while time.time() < end and is_running():
             time.sleep(0.25)
-    if is_running():
-        subprocess.run(["pkill", "-x", "RobloxPlayer"], capture_output=True)
+    pid = _pid()
+    if pid is not None:                      # still there: forced (no pkill: see is_running)
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
         time.sleep(2)
 
 
