@@ -116,6 +116,11 @@ class Bot:
         self.not_focused = 0            # Roblox would not come to the front, in a row
         self.exit_code = EXIT_OK
         self.held_failures = 0          # times the held food's machine was not found free
+        self.held_retry_at = 0.0        # ...and not looked for again before this
+        self.not_before: dict[str, float] = {}   # food -> not fetched before (trashed: nowhere to go)
+        self.fetch_blocks: dict[str, int] = {}   # food -> such trashes in a row
+        self.confirmed: dict[str, float] = {}    # machine type -> last read made to confirm a decision
+        self._dialog_notified = 0.0     # last "a dialog covers Roblox" notification
         self.started_up = False
         self.last_safety = 0.0
         self.last_summary = 0.0
@@ -133,6 +138,7 @@ class Bot:
             self.sched.learned["holding"] = key
             self.sched.save()
             self.held_failures = 0
+            self.held_retry_at = 0.0
 
     def _on_state(self, msg: str):
         if self.args.app:
@@ -216,6 +222,7 @@ class Bot:
                     raise
                 self.holding = None
                 self.once_done.add(food.key)
+                self.fetch_blocks.pop(food.key, None)
                 return
             if self.holding:
                 raise NoFreeMachine(candidates[0].machine)
@@ -269,14 +276,16 @@ class Bot:
         g.deliver(food)
         self.holding = None
         self.once_done.add(food.key)
+        self.fetch_blocks.pop(food.key, None)
         g.home()
 
     def _wanted_keys(self, now: float | None = None) -> set[str]:
         """Foods worth fetching now (a free or unknown machine of their type)."""
-        wanted = self.sched.wanted(now or time.time())
+        now = now or time.time()
+        wanted = self.sched.wanted(now)
         if self.args.once:
             wanted = [f for f in wanted if f.key not in self.once_done]
-        return {f.key for f in wanted}
+        return {f.key for f in wanted if now >= self.not_before.get(f.key, 0.0)}
 
     def _verify_unknowns(self, wanted_keys: set[str]) -> set[str]:
         """Never buy a food whose machines are only 'unknown' (not seen free):
@@ -341,8 +350,11 @@ class Bot:
         # carrying something already: it can only go into its own machine type
         if self.holding:
             food = FOODS[self.holding]
-            if self.held_failures:
-                # its machine was not found free: read the real timers again
+            # its machine was not found free: look again once the recheck is due, not
+            # sooner (live: reading 'free' again at once and walking to the same running
+            # machine looped every 16 s for 22 minutes), and read the real timers first
+            retry = self.held_retry_at if self.held_failures else 0.0
+            if self.held_failures and now >= retry:
                 self.game.scan(food.machine)
                 now = time.time()
             # after a failed look, only timers actually read count for the held food
@@ -350,17 +362,25 @@ class Bot:
             alt = self.sched.next_event(now, [f for f in foods if f.key != food.key], known_only=True)
             # decide to trash only when the other machine is about to free: until
             # then a hidden machine may turn up free (live: a strudel was trashed
-            # for a pan 43 min away, and once a minute before its toaster freed)
+            # for a pan 43 min away, and once a minute before its toaster freed) --
+            # and never while its own machine frees about as soon (live: a strudel
+            # was trashed a minute before its toaster freed, then bought again)
             look = self.T["trash_lookahead_s"]
             alt_soon = alt is not None and alt[0] - now <= look
-            if alt_soon and (self.held_failures >= 3 or t - alt[0] > self.T["switch_margin_s"]):
-                why = (f"no free {food.machine} found {self.held_failures} times" if self.held_failures >= 3 else
-                       f"a {alt[1].machine} frees at {_hm(alt[0])}, the {food.machine} only at {_hm(t)}")
+            if alt_soon and t - alt[0] > self.T["switch_margin_s"]:
+                if self._confirm(alt[1].machine, now, fresh_s=60):
+                    return                       # that row read again first: decide with it
+                own = f"only at {_hm(t)}" if t != float("inf") else "at a time not read"
+                why = f"a {alt[1].machine} frees at {_hm(alt[0])}, the {food.machine} {own}"
+                if self.held_failures:
+                    n = self.held_failures
+                    why += f" (no free {food.machine} found {n} time{'s' if n > 1 else ''})"
                 self._drop_held(why)
                 return
             # wake for the first read timer, a recheck of machines we cannot see
             # (one may be free), or the moment the trash question comes up
             wake = self.sched.next_ready(food.machine, now) if self.held_failures else t
+            wake = max(wake, retry)
             if alt is not None and alt[0] - look > now:
                 wake = min(wake, alt[0] - look)
             if wake == float("inf"):
@@ -395,6 +415,11 @@ class Bot:
         wake, food = nxt
         if wake - now > 240 and self.game.learn_a_route(now):
             return
+        # make sure that machine does free first before rolling for it: its row is read
+        # again unless read lately (a misread, or food booked to the wrong machine,
+        # had food fetched for a machine an hour from free, then trashed)
+        if self._confirm(food.machine, now, fresh_s=self.T["confirm_fresh_s"]):
+            return
         # then fetch the food whose machine frees first now, and keep it until then
         # (the roll takes a while anyway)
         log.info("all machines busy; a %s frees first, at %s: fetching %s now (%s)", food.machine,
@@ -419,17 +444,62 @@ class Bot:
                 return True
         return False
 
+    def _no_free_machine(self, machine: str) -> None:
+        """No free machine of this type was found where one was expected."""
+        # holding food: look again in a minute (a timer read a little early), then
+        # less and less often -- never the same failed look in a loop
+        u = self.T["unknown_recheck_s"]
+        recheck = (60, u, 2 * u, 3 * u)[min(self.held_failures, 3)] if self.holding else u
+        if self.holding:
+            self.held_failures += 1
+            self.held_retry_at = time.time() + recheck
+        log.warning("no empty %s visible; rechecking in %ds", machine, recheck)
+        if machine in self.sched.slots:
+            self.sched.presume_busy(machine, recheck)
+        else:
+            time.sleep(60)
+
+    def _confirm(self, machine: str, now: float, fresh_s: float) -> bool:
+        """A decision rests on this machine type's timers (fetching its food, or
+        trashing other food for it): read its row again first, unless it was read
+        within ``fresh_s`` -- then a misread or food booked to the wrong machine
+        costs nothing. Rows only (boards are read at each look upstairs), and one
+        such read per row every two minutes at most, whether it worked or not.
+        True if a read was tried: decide again with what it showed."""
+        g = self.game
+        if g.row_expected(machine) is None:
+            return False
+        if now - g.scanned_at.get(machine, 0.0) < fresh_s or now - self.confirmed.get(machine, 0.0) < 120:
+            return False
+        self.confirmed[machine] = now
+        log.info("reading the %s row again before deciding", machine)
+        g.scan_row(machine)
+        return True
+
     def _foods(self):
-        """Foods still in play (all of them, or the ones not yet done with --once)."""
-        return [f for f in FOODS.values() if not (self.args.once and f.key in self.once_done)]
+        """Foods in play: all of them (or those not yet done with --once), except a
+        food just trashed for want of a free machine."""
+        now = time.time()
+        return [f for f in FOODS.values() if not (self.args.once and f.key in self.once_done)
+                and now >= self.not_before.get(f.key, 0.0)]
 
     def _drop_held(self, why: str):
         """Trash the held food: it is the wrong one to wait with."""
         g = self.game
+        key, failed = self.holding, self.held_failures
         fr = g.home()
         if V.holding_food(fr) and not g.trash(why):
             raise NeedRecovery("could not trash the held food")
         self.holding = None
+        if key and failed:
+            # its machine was looked for and not found free: fetching the same food at
+            # once only repeats that (live: raspberry bought and trashed 27 times in
+            # two hours). Not before a while, longer each time in a row
+            n = self.fetch_blocks.get(key, 0) + 1
+            self.fetch_blocks[key] = n
+            secs = min(3600, 600 * 2 ** (n - 1))
+            self.not_before[key] = time.time() + secs
+            log.info("not fetching %s again for %d min", FOODS[key].name, secs // 60)
 
     def run(self):
         if self.args.app:
@@ -490,18 +560,7 @@ class Bot:
                         roblox.focus()
                         time.sleep(1)
                 except NoFreeMachine as e:
-                    machine = str(e)
-                    # holding food blocks everything else: look again soon
-                    # holding food: look again in a minute (a timer read a little early),
-                    # after that at the usual pace for machines hidden from view
-                    recheck = 60 if self.holding and not self.held_failures else self.T["unknown_recheck_s"]
-                    if self.holding:
-                        self.held_failures += 1
-                    log.warning("no empty %s visible; rechecking in %ds", machine, recheck)
-                    if machine in self.sched.slots:
-                        self.sched.presume_busy(machine, recheck)
-                    else:
-                        time.sleep(60)
+                    self._no_free_machine(str(e))
                 except NeedRecovery as e:
                     self._safe_recover(str(e))
                 except Exception as e:  # never crash overnight; log, recover, continue
@@ -600,12 +659,19 @@ class Bot:
         self.status.set(blocked=owner)
         self.status.activity("Waiting: a macOS dialog is covering Roblox",
                              detail="Answer it yourself: clicking it does not pause the bot, and it carries on by itself.")
-        notify("A macOS dialog is covering Roblox. Answer it, and Sandwicher carries on by itself.")
+        if time.time() - self._dialog_notified > 600:
+            # once in a while only: a notification puts up windows of its own
+            self._dialog_notified = time.time()
+            notify("A macOS dialog is covering Roblox. Answer it, and Sandwicher carries on by itself.")
         try:
+            told = False
             while True:
                 found = roblox.blocking_dialog(with_rect=True)
                 if not found:
                     break
+                if not told:
+                    told = True
+                    log.info("the dialog: %s", found)
                 # reaching for it and clicking it is not 'the user took over'
                 # (live: clicking Allow paused the bot, which had promised to carry on)
                 self.monitor.waiting_on_dialog(found[1] if isinstance(found, tuple) else None)

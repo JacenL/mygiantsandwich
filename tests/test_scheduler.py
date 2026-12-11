@@ -157,3 +157,83 @@ def test_full_scan_keeps_timers_of_machines_we_started(tmp_path):
     # once it has finished it no longer fills a slot
     s2.observe("toaster", [3000], free_signs=1, now=now + 900, complete=True)
     assert now + 780 not in s2.slots["toaster"]
+
+
+def test_a_full_look_trusts_free_signs_over_a_lone_unknown_reading(tmp_path):
+    """Live (10:10:47): boards read 1:04:24, 1:08:08, 6:25, a bogus 5:24 and two
+    free signs -- six for five boards. Every timer was kept and a free board was
+    taken for '5 min left'; the kiwi fetched for it was trashed."""
+    s = Scheduler(str(tmp_path / "s.json"))
+    now = 50_000.0
+    for r in (now + 385, now + 3864, now + 4090, now + 4270):    # started here (the last hidden now)
+        s.started("board", r, now - 600)
+    s.observe("board", [324, 385, 3864, 4088], free_signs=2, now=now, complete=True)
+    assert s.free_count("board", now) == 2
+    assert sorted(r for r in s.slots["board"] if r > now) == [now + 385, now + 3864, now + 4088]
+    # the same readings with room for all: nothing is dropped
+    s.observe("board", [324, 385, 3864, 4088], free_signs=0, now=now, complete=True)
+    assert sorted(r for r in s.slots["board"] if r > now) == [now + 324, now + 385, now + 3864, now + 4088,
+                                                              now + 4270]
+
+
+def test_one_board_read_twice_is_one_board(tmp_path):
+    """Live: '1:01:51' and '1:01:35' in one look, counted as two boards."""
+    s = Scheduler(str(tmp_path / "s.json"))
+    now = 50_000.0
+    s.started("board", now + 3700, now - 600)
+    s.observe("board", [3695, 3711, 200, 300, 400], free_signs=1, now=now, complete=True)
+    assert s.free_count("board", now) == 1
+    assert sum(1 for r in s.slots["board"] if r is not None and abs(r - (now + 3700)) < 60) == 1
+
+
+def test_remembered_boards_never_displace_what_the_screens_show(tmp_path):
+    """Boards started here but not matched by any reading (hidden, or their timers
+    are not what was remembered) come last: five screens read are five boards."""
+    s = Scheduler(str(tmp_path / "s.json"))
+    now = 50_000.0
+    for r in (now + 5000, now + 5100, now + 5200):    # no reading below is one of these misread
+        s.started("board", r, now - 300)
+    s.observe("board", [600, 1200, 1800, 2400, 3000], free_signs=0, now=now, complete=True)
+    assert sorted(r - now for r in s.slots["board"]) == [600, 1200, 1800, 2400, 3000]
+    # ...but a reading that is a remembered timer with its hour lost is that board
+    s2 = Scheduler(str(tmp_path / "s2.json"))
+    s2.started("board", now + 3924, now - 300)                 # 1:05:24 left
+    s2.observe("board", [324, 1200, 1800, 2400], free_signs=1, now=now, complete=True)   # read '5:24'
+    assert now + 3924 in s2.slots["board"] and now + 324 not in s2.slots["board"]
+    assert s2.free_count("board", now) == 1
+
+
+def test_one_board_read_from_two_sides_a_digit_off_is_one_board(tmp_path):
+    """Live (13:12:04): '29:47', '29:40', '1:38:21' and '1:38:24' -- two boards, each
+    read twice -- made four busy boards and hid two free ones."""
+    s = Scheduler(str(tmp_path / "s.json"))
+    now = 50_000.0
+    s.started("board", now + 1775, now - 4000)
+    s.started("board", now + 5903, now - 300)
+    s.observe("board", [1787, 1780, 5901, 5907], free_signs=1, now=now, complete=True)
+    busy = sorted(r - now for r in s.slots["board"] if r is not None and r > now)
+    assert busy == [1780, 5901]
+    assert s.free_count("board", now) == 1 and s.unknown_count("board", now) == 2
+    # two boards started here 8 s apart are still two
+    s2 = Scheduler(str(tmp_path / "s2.json"))
+    s2.started("board", now + 3000, now - 300)
+    s2.started("board", now + 3008, now - 292)
+    s2.observe("board", [3001, 3009], free_signs=3, now=now, complete=True)
+    assert sorted(r - now for r in s2.slots["board"] if r > now) == [3001, 3009]
+
+
+def test_a_top_scan_keeps_the_boards_started_here_over_stray_reads(tmp_path):
+    """Live (2026-12-11 14:24): a full circle read 26:16 and a stray 25:10,
+    33:17/33:18, 36:23, 39:19/39:25/39:26, and 1:05:22/1:06:23 for a board started
+    here, due in 66 min. Cut to five readings before the boards started here were
+    matched, it kept 25:10 and lost the 66-minute board."""
+    from sandwich_bot.game import _surest_first
+    now = 100000.0
+    s = Scheduler(str(tmp_path / "s.json"))
+    for r in (1569, 1994, 2179, 2359, 3977):                  # started here, due in r s
+        s.started("board", now + r, now - 600)
+    seen = [(now, x) for x in (1576, 1510, 1998, 1997, 2183, 2359, 2365, 2366, 3922, 3983)]
+    timers = _surest_first(seen, 5, now)
+    assert timers[:2] == [1997, 2365]                         # read twice: the surest
+    s.observe("board", timers, 0, now=now, complete=True)
+    assert [round(r - now) for r in s.slots["board"]] == [1576, 1997, 2183, 2359, 3983]

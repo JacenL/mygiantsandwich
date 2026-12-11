@@ -298,6 +298,9 @@ def test_blocking_dialog_finds_only_central_foreign_windows(monkeypatch):
          "kCGWindowBounds": {"X": 612, "Y": 0, "Width": 287, "Height": 32}},
         {"kCGWindowOwnerName": "NotificationCenter", "kCGWindowLayer": 23, "kCGWindowAlpha": 1.0,
          "kCGWindowBounds": {"X": 1150, "Y": 40, "Width": 350, "Height": 80}},
+        # while a banner shows, a transparent window over the whole screen (live, macOS 26)
+        {"kCGWindowOwnerName": "Notification Center", "kCGWindowLayer": 21, "kCGWindowAlpha": 1.0,
+         "kCGWindowBounds": {"X": 0, "Y": 0, "Width": 1512, "Height": 982}},
         {"kCGWindowOwnerName": "Roblox", "kCGWindowLayer": 0, "kCGWindowAlpha": 1.0,
          "kCGWindowBounds": {"X": 0, "Y": 33, "Width": 1512, "Height": 949}},
     ]

@@ -114,6 +114,7 @@ DEFAULTS: dict = {
         "safety_check_every_s": 30,
         "unknown_recheck_s": 300,
         "row_recheck_s": 1200,        # idle: read a machine row again after this long
+        "confirm_fresh_s": 300,       # before fetching for the row that frees first: read it unless this fresh
     },
     # ----------------------------------------------------------------- servo
     "servo": {
@@ -134,7 +135,6 @@ DEFAULTS: dict = {
     "rotate_drag_pts": 120,
     "roblox": {
         "place_id": 139546619723000,
-        "private_server_name": "icefall's server",
     },
 }
 

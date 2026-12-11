@@ -13,7 +13,14 @@ import os
 import time
 from datetime import date
 
+from . import textmatch as tm
 from .config import FOODS, Food
+
+
+def _clock(s: float) -> str:
+    """Seconds as a machine screen shows them: '5:24', '1:05:24'."""
+    s = int(round(s))
+    return f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}" if s >= 3600 else f"{s // 60}:{s % 60:02d}"
 
 MACHINES = ("toaster", "pan", "board")
 
@@ -135,30 +142,67 @@ class Scheduler:
         accounted for are unknown rather than kept from the old state.
         """
         now = now or time.time()
+        if complete:
+            self.slots[machine] = self._whole_view(machine, timers_s, free_signs, now)
+            self.save()
+            return
         timers = sorted(timers_s)[: self.n]
         frees = min(free_signs, self.n - len(timers))
         new: list[float | None] = [now + t for t in timers] + [now - self.margin] * frees
-        if len(new) < self.n:
-            if complete:
-                # every machine was in view -- except those hidden from it: keep the
-                # ones we started ourselves that the readings do not contradict
-                for r in sorted(r for r in self.own.get(machine, []) if r > now):
-                    if len(new) >= self.n:
-                        break
-                    if all(abs(r - x) > 20 for x in new if x is not None):
-                        new.append(r)
-                new += [None] * (self.n - len(new))
-            else:
-                # keep previously known values we did not contradict
-                old = sorted([r for r in self.slots[machine] if r is not None and r > now])
-                for r in old:
-                    if len(new) >= self.n:
-                        break
-                    if all(abs(r - x) > 20 for x in new if x is not None):
-                        new.append(r)
-                new += [None] * (self.n - len(new))
+        # keep previously known values we did not contradict
+        for r in sorted(r for r in self.slots[machine] if r is not None and r > now):
+            if len(new) >= self.n:
+                break
+            if all(abs(r - x) > 20 for x in new if x is not None):
+                new.append(r)
+        new += [None] * (self.n - len(new))
         self.slots[machine] = new
         self.save()
+
+    def _whole_view(self, machine: str, timers_s: list[int], free_signs: int, now: float) -> list:
+        """Slots from a look at every machine of the type (the boards' full circle).
+
+        Some may have been hidden from it: the machines started here that no reading
+        matches keep their timers, as far as there is room. More readings than
+        machines means one was counted twice (a screen seen from two sides, or
+        misread), so the surest go first: readings of machines started here (one
+        each), free signs (the most seen in one view), the other readings, and last
+        the unread ones started here -- a remembered timer never displaces what a
+        screen shows. Live (2026-12-11): a bogus '5:24' displaced a free board, and a
+        kiwi fetched for it was trashed. A reading that is an unread one's timer with
+        a digit lost ('5:24' of '1:05:24') is that machine. ``timers_s`` come in
+        order of trust (the surest first): the other readings fill up in that order.
+        """
+        reads = [now + t for t in timers_s]
+        matched, unread = [], []
+        own = sorted(r for r in self.own.get(machine, []) if r > now)
+        for r in own:
+            near = [x for x in reads if abs(x - r) <= 60]
+            if not near:
+                unread.append(r)
+                continue
+            x = min(near, key=lambda x: abs(x - r))
+            matched.append(x)
+            # the same screen read again from another side, a digit off (live: '29:47'
+            # and '29:40', '1:38:21' and '1:38:24' made four boards of two, and two free
+            # ones went unseen): a second machine this close would be started here too
+            others = [o for o in own if o != r]
+            reads = [y for y in reads if y != x and not (
+                abs(y - x) <= 20 and not any(abs(y - o) < abs(y - r) for o in others))]
+        for r in list(unread):
+            short = [x for x in reads if x < r and tm.misread_of(_clock(x - now), r - now)]
+            if short:
+                reads.remove(short[0])
+                unread.remove(r)
+                matched.append(r)
+        busy = matched[: self.n]
+        frees = min(free_signs, self.n - len(busy))
+        for r in reads + unread:
+            if len(busy) + frees >= self.n:
+                break
+            busy.append(r)
+        new: list[float | None] = sorted(busy) + [now - self.margin] * frees
+        return new + [None] * (self.n - len(new))
 
     # ------------------------------------------------- one machine at a time
     # Toasters and pans are tracked by position: slot k is the k-th machine of its

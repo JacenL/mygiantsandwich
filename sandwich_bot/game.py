@@ -27,6 +27,16 @@ log = logging.getLogger("bot.game")
 
 _STAMPED = __import__("re").compile(r"^\d{8}-\d{6}_[\w-]+\.jpg$")
 
+# 2: a route is only saved when the screen ahead shows that machine's own timer
+# 3: ... found by steps along the walk (k's own prompt, by the screen it floats by)
+#    and kept only if a replay ends there again (version 2 stopped late, sliding on)
+# 4: kept only if two replays (the walk, and a little further) end there: live, one
+#    replay passed toaster 2's walk at the far end of its stretch, where it ended at
+#    toaster 3 one time in two
+ROUTES_VERSION = 4
+# a timer read up close and a known one within this many seconds: the same machine
+SAME_TIMER_S = 90.0
+
 
 def prune_debug(debug_dir: str, keep: int) -> int:
     """Delete all but the newest ``keep`` timestamped debug frames; returns how many went.
@@ -64,7 +74,7 @@ class MachineBusy(Exception):
     its timer, when read, is already recorded."""
 
 
-def _distinct(ready_ats: list, n: int, now: float | None = None) -> list[float]:
+def _distinct(ready_ats: list, n: int, now: float | None = None, counts: bool = False) -> list:
     """Machine ready-times from several readings: one machine read in two views
     agrees within ~1 s (two machines can be 8 s apart). Readings may be
     ``(ready_at, suspect)``: a suspect one (a sign by the sandwich or its flag,
@@ -72,7 +82,7 @@ def _distinct(ready_ats: list, n: int, now: float | None = None) -> list[float]:
     A reading exactly an hour short of another is that timer with its hour
     dropped ('44:27' for '1:44:27'). With ``now``: a timer about to run out
     (< 5 min) must be read twice too. If more than ``n`` are left, the ones read
-    only once go first (misreads)."""
+    only once go first (misreads). With ``counts``: (ready time, times read) pairs."""
     items = [r if isinstance(r, tuple) else (r, False) for r in ready_ats]
     vals = [r for r, _ in items]
     items = [(r, sus) for r, sus in items if not any(abs(o - r - 3600) <= 3 for o in vals)]
@@ -87,7 +97,18 @@ def _distinct(ready_ats: list, n: int, now: float | None = None) -> list[float]:
         groups = [g for g in groups if len(g) > 1 or g[0][0] - now >= 300]
     if len(groups) > n:
         groups = sorted(groups, key=lambda g: -len(g))[:n]
-    return sorted(sum(r for r, _ in g) / len(g) for g in groups)
+    out = sorted((sum(r for r, _ in g) / len(g), len(g)) for g in groups)
+    return out if counts else [r for r, _ in out]
+
+
+def _surest_first(seen: list, n: int, now: float) -> list[int]:
+    """Distinct timers (seconds left) from (time read, seconds) readings of a full
+    circle, the surest first: read most often, then soonest. Not cut down to the
+    number of machines here: which readings are the machines is decided knowing
+    the ones started here (``Scheduler._whole_view``). Live, a cut to five kept a
+    stray '25:10' and dropped both reads of a board due in 66 minutes."""
+    got = _distinct([t + s for t, s in seen], 3 * n, now, counts=True)
+    return [int(r - now) for r, c in sorted(got, key=lambda g: (-g[1], g[0])) if r > now]
 
 
 def _is_finish(p) -> bool:
@@ -101,6 +122,53 @@ def _sign_txt(sg) -> str:
     if sg.kind == "timer":
         return f"{sg.seconds // 60}m"
     return "FREE" if sg.kind == "free" else "CLICK"
+
+
+def prompt_owner(fr, p, signs: list) -> tuple:
+    """The screen of the machine whose prompt ``p`` is. Seen from where the bot
+    walks up, a machine's screen is the first one right of its prompt's E key:
+    0.05-0.10 of the width for a toaster's (on its front), 0.04-0.19 for a pan's
+    (on the counter behind it); the neighbour's screen further right is 0.35+ away
+    when that one is hidden (measured live at the ends of walks, 2026-12-11).
+    Returns (screen, False); (None, True) when two screens are about as near;
+    (None, False) when none is (hidden behind the character, or unread)."""
+    x, y = p.x / fr.W, p.y / fr.H
+    near = sorted((q for q in signs if -L.PROMPT_SCREEN_LEFT <= q.x / fr.W - x <= L.PROMPT_SCREEN_RIGHT
+                   and abs(q.y / fr.H - y) < 0.3), key=lambda q: q.x / fr.W - x)
+    if not near:
+        return None, False
+    if len(near) > 1 and near[1].x - near[0].x < 0.05 * fr.W:
+        return None, True
+    return near[0], False
+
+
+def learn_zone(t_hit: float, looks: list) -> tuple | None:
+    """Where machine k's own prompt showed along a learning walk. ``looks``: (seconds
+    walked, state) at rest, in order (states as ``Game._prompt_is`` gives them); the
+    walk first saw a machine's prompt at ``t_hit``. k's stretch is in the first run
+    of 'own'/'hidden' looks with an 'own' in it, from its first 'own' to its last: a
+    'hidden' look before or after them may be a neighbour's prompt with its screen
+    hidden (live, toaster 5: toaster 4's prompt, then 0.4 s of hidden screens, then
+    its own). Returns (start, end, middle) in seconds walked -- its start is t_hit
+    when the first look is its own, else halfway from the look before; its end
+    halfway to the look after (the last look when none follows) -- or None if k's
+    own prompt never showed."""
+    i, n = 0, len(looks)
+    while i < n:
+        if looks[i][1] not in ("own", "hidden"):
+            i += 1
+            continue
+        j = i
+        while j + 1 < n and looks[j + 1][1] in ("own", "hidden"):
+            j += 1
+        own = [q for q in range(i, j + 1) if looks[q][1] == "own"]
+        if own:
+            a, b = own[0], own[-1]
+            start = t_hit if a == 0 else (looks[a - 1][0] + looks[a][0]) / 2
+            end = looks[b][0] if b == n - 1 else (looks[b][0] + looks[b + 1][0]) / 2
+            return start, end, (start + end) / 2
+        i = j + 1
+    return None
 
 
 def _merge_ground(view_signs: list, view_ts: list[float], mid0: float, width: float = 3024.0):
@@ -168,6 +236,18 @@ class Game:
         self._yaw_drag: int | None = None
         for k in [k for k in sched.learned if k.startswith("part_")]:
             sched.learned.pop(k)
+        if sched.learned.get("routes_version") != ROUTES_VERSION:
+            # routes learned with fewer checks: some end at a neighbour (live: pans 2
+            # and 3 both at pan 4, toaster 2 at toaster 3 now and then). Learned again
+            if sched.learned.get("routes") or sched.learned.get("route_fails") or sched.learned.get("learn_fails"):
+                log.info("routes: learning them again (older ones were checked less)")
+            sched.learned.pop("routes", None)
+            sched.learned.pop("route_fails", None)
+            sched.learned.pop("learn_fails", None)
+            sched.learned["routes_version"] = ROUTES_VERSION
+        # the last delivery to a row machine, checked when the row is read next
+        self._last_delivery: dict | None = None
+        self._last_busy: dict | None = None        # k taken as running at its route's end, screen unread
         self.last_input_time = time.time()
 
     # ---------------------------------------------------------------- basics
@@ -661,7 +741,7 @@ class Game:
             tgt = locate(fr)
             if tgt is None:
                 if rotations >= search_rotations:
-                    return None
+                    return self._servo_last_look(arrived)
                 rotations += 1
                 self.rotate(1)
                 continue
@@ -691,7 +771,16 @@ class Game:
                 self.inp.hold(["a" if step % 2 else "d"], 0.35)
                 stuck = 0
             last = tgt
-        return None
+        return self._servo_last_look(arrived)
+
+    def _servo_last_look(self, arrived) -> Frame | None:
+        """Before the servo gives up: one look at rest. Its looks come right after
+        each step, and a prompt shows only a moment after the character stops --
+        live, the frame taken just after it gave up showed a board's Insert prompt
+        and glow, and the kiwi held for that board was trashed minutes later."""
+        self.sleep(0.25)
+        fr = self.guard()
+        return fr if arrived(fr) else None
 
     # ------------------------------------------------------------- the lever
     def roll(self, wanted: set[str], max_pulls: int | None = None) -> str | None:
@@ -937,12 +1026,20 @@ class Game:
         def locate(f: Frame):
             # on the ground a glow whose sign is hidden (flag, sandwich) is fine too
             ts = V.machine_targets(f, food.machine, self.cfg, unsigned_ok=food.floor == "ground")
-            if not ts:
-                return None
-            best = min(ts, key=lambda t: (not t.has_sign,
-                                          math.hypot(t.blob.cx / f.W - ax, t.blob.cy / f.H - ay)))
-            b = best.blob
-            return b.cx / f.W, (b.y1 - 0.25 * (b.y1 - b.y0)) / f.H
+            if ts:
+                best = min(ts, key=lambda t: (not t.has_sign,
+                                              math.hypot(t.blob.cx / f.W - ax, t.blob.cy / f.H - ay)))
+                b = best.blob
+                return b.cx / f.W, (b.y1 - 0.25 * (b.y1 - b.y0)) / f.H
+            if food.floor == "top":
+                # a board's glow can stay out of sight until the character is near it
+                # (live: a free board's PLACE FOOD was read by the scan, and no glow
+                # showed on two trips): head for the board under its free sign. Its
+                # Insert prompt and glow are still needed to press E
+                fs = V.free_signs(f, food.machine)
+                if fs:
+                    return fs[0].cx / f.W, min(0.95, fs[0].cy / f.H + L.BOARD_BELOW_SIGN)
+            return None
 
         def arrived(f: Frame):
             # 'Insert' shows at every empty machine while holding food; only the
@@ -1398,13 +1495,19 @@ class Game:
         fr = self.row_view(machine)
         got = self.read_row(machine, fr)
         self.save_debug(fr, f"row_{machine}", stamp=False)
-        self.apply_row(machine, got, fr.ts)
-        self.rescan.discard(machine)
-        self.scanned_at[machine] = time.time()
+        self._take_row(machine, got, fr.ts)
         log.info("%s row: %s | %s", machine, " ".join(
             f"{k + 1}:{_sign_txt(got[k])}" if k in got else f"{k + 1}:-" for k in range(self.sched.n)),
             self.sched.summary())
         return got
+
+    def _take_row(self, machine: str, got: dict[int, V.MSign], ts: float) -> None:
+        """Keep what one look at the whole row (from its hub) showed."""
+        self.apply_row(machine, got, ts)
+        self._check_delivery(machine, got, ts)
+        self._check_busy(machine, got)
+        self.rescan.discard(machine)
+        self.scanned_at[machine] = time.time()
 
     def apply_row(self, machine: str, got: dict[int, V.MSign], ts: float):
         now = time.time()
@@ -1413,8 +1516,14 @@ class Game:
             old = self.sched.slots[machine][k]
             if sg.kind == "timer":
                 if sg.seconds <= food.cook_s + 5:
-                    self.sched.set_machine(machine, k, ts + sg.seconds, save=False)
                     self.pending[machine].discard(k)
+                    if old is not None and old > now and old - (ts + sg.seconds) > 120 \
+                            and tm.misread_of(sg.text or "", old - ts):
+                        # far sooner than known, and just what a lost digit makes of it
+                        log.info("%s %d: read %r, taken as a misread of its %d min left",
+                                 machine, k + 1, sg.text, (old - ts) // 60)
+                        continue
+                    self.sched.set_machine(machine, k, ts + sg.seconds, save=False)
             elif sg.kind == "free":
                 if old is None or old > now:
                     self.sched.set_machine(machine, k, now - self.sched.margin, save=False)
@@ -1431,9 +1540,10 @@ class Game:
 
     def go_to_machine(self, machine: str, k: int, *, learn_ok: bool = True) -> tuple[Frame, V.Prompt | None]:
         """Hub -> face machine k -> walk up to it. A known route is replayed (turn,
-        walk); otherwise the machine's screen is centred and the walk lasts until a
-        prompt shows (the route is then saved). Returns the frame on arrival and the
-        prompt there (None: nothing showed)."""
+        walk). Otherwise, k running, its route is learned: k's screen is centred
+        from the hub, ``_learn_walk`` finds how long a walk ends at k's own prompt,
+        and the route is kept only if a replay from the hub ends there again.
+        Returns the frame on arrival and the prompt there (None: nothing showed)."""
         routes = self._routes(machine)
         r = routes.get(str(k))
         if not self.to_hub(machine):
@@ -1451,42 +1561,191 @@ class Game:
             # held food floats over the character's head and hides the middle of the
             # view, where the machine would be centred: routes are learned empty-handed
             return self.snap(), None
-        turned = self._face_row_machine(machine, k)
+        turned = self._face_row_machine(machine, k, running=True)
         if turned is None:
             return self.snap(), None
+        ref = self.sched.slots[machine][k]
         self._learn_walked = True
-        walked, fr, p = self._walk_until_prompt(L.WALK_MAX_S)
-        if p is not None and (p.action == "Insert" or _is_finish(p)) and abs(p.x / fr.W - 0.5) < 0.25:
-            # Insert, or a running machine's 'Finish Food': either way the machine
-            # straight ahead is reached
-            routes[str(k)] = {"turn_pts": int(turned), "walk": round(walked, 3)}
+        walk, seen = self._learn_walk(machine, k, ref)
+        if walk is None:
+            log.info("%s %d: its own prompt did not show on the way (%s)", machine, k + 1, seen)
+            return self.snap(), None
+        # kept only if the same walk from the hub ends at k's own prompt again. A walk
+        # in one go can carry further than the steps did (live, toaster 2: its prompt
+        # to 1.20 s in steps, 1.10 s in one go), so a little further is tried too, and
+        # a walk that ends at another machine's prompt there is shortened
+        tried = []
+        try:
+            for w in (walk, walk + L.LEARN_MARGIN_S, walk - L.LEARN_MARGIN_S / 2):
+                if len(tried) == 2 and tried[1][1] in ("own", "hidden"):
+                    break                    # a little further still ends at k's: keep walk
+                if len(tried) == 1 and tried[0][1] not in ("own", "hidden"):
+                    break                    # the walk itself did not end there
+                routes[str(k)] = {"turn_pts": int(turned), "walk": round(w, 3)}   # (to replay it)
+                self.home()
+                fr, p = self.go_to_machine(machine, k)
+                tried.append((round(w, 2), self._prompt_is(machine, k, ref, fr, p)))
+        except BaseException:
+            routes.pop(str(k), None)         # stopped before the replays were done: not kept
+            raise
+        ok = tried[0][1] in ("own", "hidden") and (tried[1][1] in ("own", "hidden") or
+                                                   (len(tried) > 2 and tried[2][1] in ("own", "hidden")))
+        replays = ", ".join(f"{w:.2f}s: {st}" for w, st in tried)
+        if ok:
+            w = walk if tried[1][1] in ("own", "hidden") else tried[2][0]
+            routes[str(k)] = {"turn_pts": int(turned), "walk": round(w, 3)}
+            self.sched.learned.get("learn_fails", {}).pop(f"{machine}{k}", None)
             self.sched.save()
-            log.info("learned the route to %s %d: turn %+d pt, walk %.2fs", machine, k + 1, turned, walked)
+            log.info("learned the route to %s %d: turn %+d pt, walk %.2fs (%s; replayed %s)",
+                     machine, k + 1, turned, w, seen, replays)
+        else:
+            routes.pop(str(k), None)
+            log.info("%s %d: the walk did not end at its prompt when replayed (%s; %s)",
+                     machine, k + 1, replays, seen)
         return fr, p
 
-    def _face_row_machine(self, machine: str, k: int) -> int | None:
+    def _learn_walk(self, machine: str, k: int, ref: float) -> tuple[float | None, str]:
+        """At the hub, facing running machine k (due at ``ref``): how long must W be
+        held for the walk to end where k's own prompt shows? Walks until a machine's
+        prompt first shows (looking all the while), then on in short steps, looking
+        at rest after each one, until another machine's prompt (or none) takes over
+        from k's. Returns (the middle of k's stretch in seconds of W held, or None;
+        what was seen, for the log). Live, toaster 3's prompt showed from ~1.0 to
+        ~1.6 s, then the walk slid along its face to toaster 4's."""
+        t_hit = None
+        with self.inp.keys_down(["w"]):
+            t0 = time.time()
+            while time.time() - t0 < L.WALK_MAX_S:
+                self.ctl.check()
+                fr = self.snap()
+                if not fr.roblox:
+                    raise NotFocused("Roblox left the front while walking")
+                key = V.find_e_key(fr)
+                if key is None or abs(key[1] / fr.W - 0.5) > 0.3:
+                    continue
+                p = V.find_prompt(fr)
+                if p is not None and (p.action == "Insert" or _is_finish(p)):
+                    t_hit = max(0.0, fr.ts - t0)     # (not the plate's 'Sandwich Info')
+                    break
+            t = time.time() - t0
+        self.last_input_time = time.time()
+        if t_hit is None:
+            return None, f"no prompt within {L.WALK_MAX_S:.1f}s"
+        looks: list[tuple[float, str]] = []
+        for _ in range(L.LEARN_LOOKS):
+            self.sleep(0.15)
+            fr = self.guard()
+            st = self._prompt_is(machine, k, ref, fr)
+            looks.append((t, st))
+            if st in ("other", "none") and any(s == "own" for _, s in looks):
+                break                                # past k's stretch
+            if t >= L.WALK_MAX_S + 1.0:
+                break
+            self.inp.hold(["w"], L.LEARN_STEP_S)
+            self.last_input_time = time.time()
+            t += L.LEARN_STEP_S
+        seen = f"a prompt at {t_hit:.2f}s, then " + " ".join(f"{a:.2f}:{b}" for a, b in looks)
+        z = learn_zone(t_hit, looks)
+        if z is None:
+            return None, seen
+        # early in k's stretch: its start was seen walking in one go, its end only
+        # in steps, which carry less far than a walk in one go
+        walk = z[0] + L.LEARN_AIM * (z[1] - z[0])
+        return walk, f"{seen}; its own from {z[0]:.2f} to {z[1]:.2f}s"
+
+    def _prompt_is(self, machine: str, k: int, ref: float, fr: Frame, p: V.Prompt | None = None) -> str:
+        """Whose prompt shows here, for k's route (empty-handed, k running, due at
+        ``ref`` as just read from the hub)? 'own': k's (the screen it floats by shows
+        k's timer); 'other': another machine's (that screen says free, or shows a
+        known neighbour's timer, or k's screen is elsewhere in view); 'hidden': one
+        in the middle whose screen is hidden behind the character or read wrong
+        (live: toaster 3's half-hidden screen read '2:06' and '315'); 'none': no
+        running machine's prompt."""
+        if p is None:
+            p = V.find_prompt(fr)
+        if p is None or not _is_finish(p):
+            return "none"
+        signs = V.machine_signs(fr, L.AHEAD_ROI, min_h=0.015)
+        slots = self.sched.slots[machine]
+
+        def whose(q):
+            """The machine whose known timer the screen shows (k first), or None."""
+            if q.kind != "timer":
+                return None
+            t = fr.ts + q.seconds
+            near = [j for j, r in enumerate(slots) if r is not None and abs(r - t) <= L.LEARN_TIMER_TOL]
+            if abs(ref - t) <= L.LEARN_TIMER_TOL:
+                return k
+            return near[0] if near else None
+
+        own, unsure = prompt_owner(fr, p, signs)
+        if own is not None and whose(own) == k:
+            return "own"
+        if own is not None and (own.kind == "free" or whose(own) not in (None, k)):
+            return "other"
+        if any(whose(q) == k for q in signs):
+            return "other"                  # k's screen is elsewhere in view: not k's prompt
+        x = own.x / fr.W if own is not None else p.x / fr.W + L.PROMPT_SCREEN_DX
+        if unsure or abs(x - 0.5) > L.HIDDEN_BAND:
+            return "other"
+        return "hidden"
+
+    def _timer_owner(self, machine: str, ready_at: float, prefer: int) -> int | None:
+        """Whose timer is this (a screen read up close), going by the known ones?
+        ``prefer`` when its own matches; else the neighbour whose timer matches
+        (the closest); None when no known timer matches."""
+        s = self.sched.slots[machine]
+        near = [j for j, r in enumerate(s) if r is not None and abs(r - ready_at) <= SAME_TIMER_S]
+        if prefer in near:
+            return prefer
+        return min(near, key=lambda j: abs(s[j] - ready_at)) if near else None
+
+    def _face_row_machine(self, machine: str, k: int, *, running: bool = False) -> int | None:
         """At the hub: turn (mouse drags) until machine k's screen is in the middle
         of the view. Returns the total turn in drag points from the squared camera,
-        or None if the screen was lost."""
+        or None if the screen was lost (or, with ``running``, k is not running)."""
         fr = self.row_view(machine)
         total = L.HUB_VIEW_DRAG.get(machine, 0)
-        sg = self.read_row(machine, fr).get(k)
+        got = self.read_row(machine, fr)
+        self._take_row(machine, got, fr.ts)          # a fresh look at the whole row: kept
+        sg = got.get(k)
         if sg is None:
             log.info("%s %d: its screen is not in the hub view", machine, k + 1)
+            return None
+        r = self.sched.slots[machine][k]
+        if running and (sg.kind != "timer" or r is None or r - time.time() < 120):
+            # free or about to be: empty-handed, no prompt shows there to walk to
+            log.info("%s %d: not running (%s); its route is learned later", machine, k + 1, _sign_txt(sg))
             return None
         learned = self.sched.learned.get("turn_pts_per_x")
         g = float(learned or L.TURN_PTS_PER_X)
         cam_dir = self.sched.learned.get("cam_dir", 1)
+
+        def faced(q, ts):
+            """k's screen is in the middle -- unless it shows another machine's known
+            timer: the turn followed a neighbour's screen, and a walk from there
+            could only meet the neighbour's prompts."""
+            if running and q.kind == "timer" and abs(ts + q.seconds - r) > L.LEARN_TIMER_TOL:
+                slots = self.sched.slots[machine]
+                j = next((j for j, rj in enumerate(slots) if j != k and rj is not None
+                          and abs(rj - ts - q.seconds) <= L.LEARN_TIMER_TOL), None)
+                if j is not None:
+                    log.info("%s %d: the screen turned to shows %s %d's timer (%s)",
+                             machine, k + 1, machine, j + 1, _sign_txt(q))
+                    return None
+            return total
+
         x = sg.x / fr.W
+        cur = sg
         for i in range(6):
             if abs(x - 0.5) <= L.CENTER_TOL:
-                return total
+                return faced(cur, fr.ts)
             # until the drag strength is known, aim short: an overshoot could put a
             # neighbour's screen where this one was expected
             frac = 1.0 if learned else 0.7
             pts = int(round(max(-900.0, min(900.0, (x - 0.5) * g * frac * cam_dir))))
             if pts == 0:
-                return total
+                return faced(cur, fr.ts)
             self.yaw_drag(pts, fr)
             total += pts
             self.sleep(0.25)
@@ -1497,63 +1756,14 @@ class Game:
             if not near:
                 log.info("%s %d: lost its screen while turning", machine, k + 1)
                 return None
-            x2 = min(near, key=lambda q: abs(q.x / fr.W - x_pred)).x / fr.W
+            cur = min(near, key=lambda q: abs(q.x / fr.W - x_pred))
+            x2 = cur.x / fr.W
             if abs(x - x2) > 0.01 and (x - x2) * (x - 0.5) > 0:
                 g = 0.5 * g + 0.5 * abs(pts) / abs(x - x2)   # learn how far a point turns
                 self.sched.learned["turn_pts_per_x"] = round(max(300.0, min(8000.0, g)), 1)
                 learned = g
             x = x2
-        return total if abs(x - 0.5) <= 2 * L.CENTER_TOL else None
-
-    def _walk_until_prompt(self, max_s: float) -> tuple[float, Frame, V.Prompt | None]:
-        """Hold W until a prompt's E icon shows, then a moment longer (well inside its
-        range). Returns (seconds walked, frame, prompt or None)."""
-        t0 = time.time()
-        seen = False
-        fr = None
-        with self.inp.keys_down(["w"]):
-            while time.time() - t0 < max_s:
-                self.ctl.check()
-                fr = self.snap()
-                if not fr.roblox:
-                    raise NotFocused("Roblox left the front while walking")
-                k = V.find_e_key(fr)
-                if k is None or abs(k[1] / fr.W - 0.5) > 0.3:
-                    continue
-                p = V.find_prompt(fr)
-                if p is None or not (p.action == "Insert" or _is_finish(p)):
-                    continue            # another prompt (the plate's 'Sandwich Info'): keep going
-                if p.action == "Insert" and not V.glow_at(fr, self.cfg, p.x, p.y):
-                    continue            # an empty machine of another kind: not the one
-                if not self.ahead_is_nearest(fr):
-                    continue            # a neighbour nearer the path: keep walking to the one ahead
-                seen = True
-                end = time.time() + L.WALK_EXTRA_S
-                while time.time() < end:
-                    self.ctl.check()
-                    time.sleep(0.01)
-                break
-        walked = time.time() - t0
-        self.last_input_time = time.time()
-        self.sleep(0.15)
-        fr = self.guard()
-        return walked, fr, (V.find_prompt(fr) if seen else None)
-
-    @staticmethod
-    def ahead_is_nearest(fr: Frame) -> bool:
-        """Is the nearest machine (the biggest screen in view, whose prompt shows) the
-        one straight ahead? Walking at a machine can pass close to its neighbour, whose
-        prompt then shows first (measured live: the walk to pan 3 stopped at pan 4)."""
-        signs = V.machine_signs(fr, (0.0, 0.11, 0.885, 0.85), min_h=0.015)
-        if not signs:
-            return True                         # nothing readable: the prompt decides
-        big = max(signs, key=lambda q: q.h)
-        return abs(big.x / fr.W - 0.5) <= 0.2
-
-    def read_machine_here(self, fr: Frame, food: Food) -> V.MSign | None:
-        """The screen of the machine straight ahead (largest one near the middle)."""
-        signs = [q for q in V.machine_signs(fr, (0.2, 0.11, 0.8, 0.75), min_h=0.015)]
-        return max(signs, key=lambda q: q.h) if signs else None
+        return faced(cur, fr.ts) if abs(x - 0.5) <= 2 * L.CENTER_TOL else None
 
     def deliver_row(self, food: Food) -> float:
         """Carry the held food to a known-free machine of its row along its route,
@@ -1605,19 +1815,12 @@ class Game:
             return self._route_failed(food, k, "no route learned yet", forget=False)
         fr, p = self.go_to_machine(m, k)
         if p is not None and _is_finish(p):
-            # running after all: read its timer (right ahead, close up) and move on
-            sg = self.read_machine_here(fr, food)
-            ready = fr.ts + sg.seconds if sg is not None and sg.kind == "timer" else None
-            self.sched.set_machine(m, k, ready if ready is not None else time.time() + 600)
-            log.info("%s %d is running (%s); trying another", m, k + 1, _sign_txt(sg) if sg else "timer unread")
-            raise MachineBusy(m)
+            return self._at_running_machine(food, k, fr, p)
         why = None
         if not (p and p.action == "Insert"):
             why = f"no Insert prompt there ({p})"
         elif not V.glow_at(fr, self.cfg, p.x, p.y):
             why = "the machine there does not take this food (no glow)"
-        elif not self.ahead_is_nearest(fr):
-            why = "the route ends nearer a neighbour"
         elif not self.press_e("Insert", frame=None):
             why = "the Insert prompt changed"
         else:
@@ -1627,19 +1830,14 @@ class Game:
                 why = "Insert did not take the food"
         if why is not None:
             return self._route_failed(food, k, why)
-        r = self._routes(m).get(str(k))
-        if r is not None and r.get("fail"):
-            r["fail"] = 0
         # the machine that took it now says CLICK ...: straight ahead if it was k
         sign = self._find_sign(fr, food.start_sign)
-        if sign is not None and abs(sign.cx / fr.W - 0.5) > 0.25:
+        missed = sign is not None and abs(sign.cx / fr.W - 0.5) > 0.25
+        if missed:
             log.info("%s %d: the loaded machine is off to the side (x=%.2f): a neighbour took it; "
-                     "its route is dropped and the row gets read again", m, k + 1, sign.cx / fr.W)
+                     "the row gets read again", m, k + 1, sign.cx / fr.W)
             self.rescan.add(m)
-            self._routes(m).pop(str(k), None)
-            fails = self.sched.learned.setdefault("route_fails", {})
-            fails[f"{m}{k}"] = fails.get(f"{m}{k}", 0) + 1
-            self.sched.save()
+            self._route_miss(m, k, "a neighbour took the food")
         ready_at = self.activate(food)
         self.sched.set_machine(m, k, ready_at)
         self.pending[m].discard(k)
@@ -1647,28 +1845,148 @@ class Game:
         status.event("delivered", food=food.key, machine=m, k=k, ready_at=ready_at)
         log.info("started %s in %s %d -> ready in %d min | %s", food.name, m, k + 1,
                  int((ready_at - time.time()) / 60), self.sched.summary())
+        # read the row again right away (hands empty: every screen shows) to make
+        # sure it was k that took it -- the next decisions rest on these timers
+        # (a miss already counted here is not counted again by that read)
+        self._last_delivery = {"m": m, "k": k, "ready_at": ready_at, "route": True, "missed": missed,
+                               "t": time.time()}
+        self.rescan.add(m)
         return ready_at
 
-    def _route_failed(self, food: Food, k: int, why: str, forget: bool = True) -> float:
-        """The way to machine k did not end at it: forget the route (a wrong one is
-        never replayed twice), deliver by sight from here, and read the row again
-        later (which machine got the food is then not certain)."""
+    def _at_running_machine(self, food: Food, k: int, fr: Frame, p: V.Prompt) -> float:
+        """A route to machine k ended at a running machine's 'Finish Food' prompt.
+        Whose prompt is it? The screen it floats by tells (``prompt_owner``):
+
+        * a neighbour's known timer, or INSERT FOOD: the route ends at a neighbour
+          (or short of k, which is free): a miss (``_route_miss``), and the food
+          goes in by sight;
+        * k's timer (or one no machine is known to have), or not readable (hidden
+          behind the character and the food): an empty machine that takes the food
+          and glows in view gets it, by sight; else k is taken as running until its
+          row is read again -- and if that read shows k free, the route missed
+          (``_check_busy``).
+
+        Live (2026-12-11), reading every such stop as 'k is running' left toaster 3
+        and pans 2 and 3 empty for hours while food was trashed."""
         m = food.machine
-        if forget and self._routes(m).pop(str(k), None) is not None:
-            # only a route that existed can fail (two failures: not learned again)
-            fails = self.sched.learned.setdefault("route_fails", {})
-            fails[f"{m}{k}"] = fails.get(f"{m}{k}", 0) + 1
+        own, _ = prompt_owner(fr, p, V.machine_signs(fr, L.AHEAD_ROI, min_h=0.015))
+        if own is not None and own.kind == "free":
+            return self._route_failed(food, k, "a running machine's prompt shows there, but the screen "
+                                               "by it says free")
+        ready = fr.ts + own.seconds if own is not None and own.kind == "timer" else None
+        if ready is not None:
+            j = self._timer_owner(m, ready, prefer=k)
+            if j is not None and j != k:
+                return self._route_failed(food, k, f"the route ends at {machine_label(m, j).lower()} "
+                                                   f"({_sign_txt(own)} left, its timer)")
+        if V.machine_targets(fr, m, self.cfg):
+            # k runs (or its screen went unread), but an empty one is right here
+            if ready is not None:
+                self.sched.set_machine(m, k, ready, save=False)
+            return self._route_failed(food, k, f"it is running ({_sign_txt(own) if ready else 'screen hidden'}), "
+                                               "but an empty one glows nearby", forget=False, attribute=False)
+        self.sched.set_machine(m, k, ready if ready is not None else time.time() + 600)
+        self.rescan.add(m)          # it was thought free: read the row once the hands are empty
+        self._last_busy = {"m": m, "k": k, "t": time.time()}    # checked by the row read that follows
+        log.info("%s %d is running (%s); trying another", m, k + 1,
+                 _sign_txt(own) if ready is not None else "its screen is hidden")
+        raise MachineBusy(m)
+
+    def _check_busy(self, machine: str, got: dict[int, V.MSign]) -> None:
+        """The row read after k's route ended at a 'Finish Food' prompt and k was
+        taken as running: if k shows free after all, the prompt was a neighbour's
+        and the route missed (``_route_miss``)."""
+        b = self._last_busy
+        if not b or b["m"] != machine:
+            return
+        self._last_busy = None
+        k = b["k"]
+        if time.time() - b["t"] > 900 or k not in got or got[k].kind != "free":
+            return
+        self._route_miss(machine, k, "free after all, but its route ended at a running machine's prompt")
+
+    def _route_miss(self, machine: str, k: int, why: str) -> bool:
+        """k's route ended somewhere else. Once can be the walk's spread (the hub
+        spot varies by a stud or so between trips: a replay of the same route
+        ended at toaster 2 once and at its neighbour once, live); twice in a row
+        the route is wrong: dropped, and a strike in ``route_fails`` (two strikes:
+        not learned again). True when dropped."""
+        r = self._routes(machine).get(str(k))
+        if r is None:
+            return False
+        r["fail"] = r.get("fail", 0) + 1
+        if r["fail"] < 2:
             self.sched.save()
+            log.info("%s %d: %s; its route is kept (missed once)", machine, k + 1, why)
+            return False
+        self._routes(machine).pop(str(k), None)
+        fails = self.sched.learned.setdefault("route_fails", {})
+        fails[f"{machine}{k}"] = fails.get(f"{machine}{k}", 0) + 1
+        self.sched.save()
+        log.info("%s %d: %s; its route missed twice in a row: dropped", machine, k + 1, why)
+        return True
+
+    def _route_failed(self, food: Food, k: int, why: str, forget: bool = True,
+                      attribute: bool = True) -> float:
+        """The way to machine k did not end at it: count the miss against the
+        route (``_route_miss``), deliver by sight from here, and read the row again
+        right after (which machine got the food is then not certain). With
+        ``attribute`` False (k was found running) the food is booked to another
+        machine thought free until that read."""
+        m = food.machine
+        if forget:
+            self._route_miss(m, k, why)
         log.info("%s %d: %s; finding a free one by sight", m, k + 1, why)
         status.activity(f"Taking {food.name} to a free {machine_label(m).lower()}", detail=why)
         self.rescan.add(m)
         ready_at = self._deliver_by_sight(food)
-        self.sched.set_machine(m, k, ready_at)
+        if not attribute:
+            others = [j for j in self.sched.free_machines(m) if j != k]
+            k = others[0] if others else None
+        if k is not None:
+            self.sched.set_machine(m, k, ready_at)
         self.sched.count("delivered", food=food.key)
         status.event("delivered", food=food.key, machine=m, k=k, ready_at=ready_at)
         log.info("started %s -> ready in %d min | %s", food.name, int((ready_at - time.time()) / 60),
                  self.sched.summary())
+        self._last_delivery = {"m": m, "k": k, "ready_at": ready_at, "route": False, "t": time.time()}
         return ready_at
+
+    def _check_delivery(self, machine: str, got: dict[int, V.MSign], ts: float) -> None:
+        """The row read right after a delivery: did the machine walked to take the
+        food? If a neighbour shows the new timer while k does not, the route led
+        there: a miss (``_route_miss``), unless the delivery already counted it. If
+        k took it, the route's misses are cleared. The slots hold what was read."""
+        d = self._last_delivery
+        if not d or d["m"] != machine:
+            return
+        self._last_delivery = None
+        k = d["k"]
+        if time.time() - d["t"] > 900 or k is None or k not in got:
+            return                          # too old, or k not in view: nothing to tell
+        near = [j for j, sg in got.items()
+                if sg.kind == "timer" and abs(ts + sg.seconds - d["ready_at"]) <= 120]
+        if not near and got[k].kind == "timer" and tm.misread_of(got[k].text or "", d["ready_at"] - ts):
+            near = [k]                      # k shows it with a digit lost (live: '29:47' of 1:29:47)
+        if k in near:
+            r = self._routes(machine).get(str(k)) if d["route"] else None
+            if r is not None and r.get("fail"):
+                r["fail"] = 0               # its route worked: a miss before was the walk's spread
+                self.sched.save()
+            return                          # it went where it was meant to
+        if not near:
+            log.info("%s row: %s does not show the food just put in (%s), nor does any other",
+                     machine, machine_label(machine, k).lower(), _sign_txt(got[k]))
+            return
+        j = min(near, key=lambda j: abs(ts + got[j].seconds - d["ready_at"]))
+        log.info("%s row: the food %s %s %d went into %s %d", machine,
+                 "meant for" if d["route"] else "booked to", machine, k + 1, machine, j + 1)
+        if got[k].kind == "timer":
+            # k never took it: its own timer counts, even one that looked like a
+            # misread of the delivered one
+            self.sched.set_machine(machine, k, ts + got[k].seconds)
+        if d["route"] and not d.get("missed"):
+            self._route_miss(machine, k, f"its route led to {machine} {j + 1}")
 
     def learn_a_route(self, now: float | None = None) -> bool:
         """Empty-handed and idle: learn the route to one running machine of a mapped row
@@ -1676,6 +1994,7 @@ class Game:
         distance as 'Insert' does when it is empty. True if one was tried."""
         now = now or time.time()
         fails = self.sched.learned.get("route_fails", {})
+        tries = self.sched.learned.get("learn_fails", {})
         for m in ("toaster", "pan"):
             if self.row_expected(m) is None:
                 continue
@@ -1683,10 +2002,15 @@ class Game:
             for k, r in enumerate(self.sched.slots[m]):
                 if str(k) in routes or fails.get(f"{m}{k}", 0) >= 2 or k in self.pending[m]:
                     continue
+                if tries.get(f"{m}{k}", 0) >= L.LEARN_TRIES:
+                    continue                    # found by sight from now on
                 if r is None or r - now < 120:
                     continue                    # free (no prompt without food) or about to be
                 if now < self._learn_later.get(f"{m}{k}", 0):
                     continue
+                if any(j != k and q is not None and abs(q - r) < 2 * L.LEARN_TIMER_TOL + 5
+                       for j, q in enumerate(self.sched.slots[m])):
+                    continue                    # a neighbour's screen would show the same time
                 log.info("idle: learning the route to %s %d (running, %d min left)", m, k + 1, (r - now) // 60)
                 status.activity(f"Learning the way to {machine_label(m, k)}", target=(m, k))
                 self.home()
@@ -1701,13 +2025,22 @@ class Game:
                     # never walked: its screen was not read from the hub (a moment's
                     # misread; live, the next try worked). Not the route's fault, so not
                     # counted -- but not tried again at once either (never a loop)
-                    self._learn_later[f"{m}{k}"] = time.time() + 600
+                    self._learn_later[f"{m}{k}"] = max(now, time.time()) + 600
                     log.info("idle: %s %d not faced from the hub; trying again in 10 min", m, k + 1)
                 elif str(k) not in routes:
-                    fails[f"{m}{k}"] = fails.get(f"{m}{k}", 0) + 1
-                    self.sched.learned["route_fails"] = fails
+                    # walked, and k's own prompt did not show or the replays missed it:
+                    # often the walk's spread (live, toaster 2 and 3 both worked at the
+                    # next try). Learning only takes idle time: tried again later, less
+                    # and less often, and given up after LEARN_TRIES
+                    n = tries.get(f"{m}{k}", 0) + 1
+                    tries[f"{m}{k}"] = n
+                    self.sched.learned["learn_fails"] = tries
                     self.sched.save()
-                    log.info("idle: no route to %s %d (%s)", m, k + 1, p)
+                    wait = 600 * 2 ** (n - 1)
+                    self._learn_later[f"{m}{k}"] = max(now, time.time()) + wait
+                    log.info("idle: no route to %s %d (%s); %s", m, k + 1, p,
+                             f"trying again in {wait // 60} min" if n < L.LEARN_TRIES
+                             else "it is found by sight from now on")
                 return True
         return False
 
@@ -1822,7 +2155,7 @@ class Game:
             self.rotate(1, ms=500)
         log.info("top scan read %d free sign(s) at most per view; timers: %s", frees, " ".join(reads))
         now = time.time()
-        timers = [int(r - now) for r in _distinct([t + s for t, s in seen], self.sched.n, now) if r > now]
+        timers = _surest_first(seen, self.sched.n, now)
         # boards never seen stay 'unknown' (None) -- never assumed free
         self.sched.observe("board", timers, frees, complete=True)
         self.scanned_at["top"] = time.time()

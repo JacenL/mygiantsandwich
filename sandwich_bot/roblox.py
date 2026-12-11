@@ -125,7 +125,12 @@ def window_info() -> dict:
 # windows that do not take Roblox's place as the active app
 _DIALOG_OWNERS = {"UserNotificationCenter", "SecurityAgent", "CoreServicesUIAgent",
                   "universalAccessAuthWarn", "UserNotificationCenterService", "Captive Network Assistant"}
-_NEVER_BLOCKERS = {"Roblox", "RobloxPlayer", "Sandwicher", "Window Server", "Dock", "Python", "python3"}
+# Notification Center's banners sit at the top right, and while one shows (or slides
+# away) it also has a transparent window over the whole screen (live, macOS 26: layer
+# 21, 1512x982). Neither covers the game; taking them for a dialog made every "a
+# dialog covers Roblox" notification set off the next wait (2026-12-11).
+_NEVER_BLOCKERS = {"Roblox", "RobloxPlayer", "Sandwicher", "Window Server", "Dock", "Python", "python3",
+                   "Notification Center", "NotificationCenter"}
 
 
 def blocking_dialog(screen_w: float | None = None, screen_h: float | None = None,

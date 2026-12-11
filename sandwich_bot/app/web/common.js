@@ -17,8 +17,8 @@
       const { kind, data } = msg;
       const st = SW.state;
       switch (kind) {
-        case "init": Object.assign(st, data); st.clockSkew = (data.bot && data.bot.now) ? data.bot.now - Date.now() / 1000 : 0; break;
-        case "bot": st.bot = data; st.clockSkew = data.now ? data.now - Date.now() / 1000 : st.clockSkew; break;
+        case "init": Object.assign(st, data); break;
+        case "bot": st.bot = data; break;
         case "status": st.status = data || {}; break;
         case "state": st.state = data || {}; break;
         case "perms": st.perms = data; break;
@@ -44,7 +44,10 @@
   });
 
   // ------------------------------------------------------------ time
-  SW.now = () => Date.now() / 1000 + (SW.state.clockSkew || 0);
+  // the bot, the app and this page share the Mac's clock: no correction. One taken
+  // from a message delivered late (a hidden window runs scripts late) put every
+  // countdown behind the game's timers
+  SW.now = () => Date.now() / 1000;
   SW.pad = (n) => String(n).padStart(2, "0");
   SW.hms = (s) => {
     s = Math.max(0, Math.floor(s));

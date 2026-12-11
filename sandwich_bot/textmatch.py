@@ -184,6 +184,41 @@ def parse_timer(text: str) -> int | None:
     return None
 
 
+def _digits_seconds(d: str) -> int | None:
+    """A machine timer's digits without colons -> seconds: 'SS' never, 'MSS',
+    'MMSS', 'HMMSS' (cook times stay under two hours)."""
+    if len(d) == 5:
+        h, mm, ss = int(d[0]), int(d[1:3]), int(d[3:])
+        return h * 3600 + mm * 60 + ss if h <= 2 and mm < 60 and ss < 60 else None
+    if len(d) in (3, 4):
+        mm, ss = int(d[:-2]), int(d[-2:])
+        return mm * 60 + ss if ss < 60 else None
+    return None
+
+
+def misread_of(text: str, expected_s: float, tol: float = 90.0) -> bool:
+    """Could this timer text be a timer at ``expected_s`` read short? A thin '1'
+    is easily lost ('2:32' of '21:32', live: a pan's timer read 19 min short), so
+    is the hour ('6:25' of '1:06:25'), and a screen cut off by held food shows
+    hours and minutes as if they were minutes and seconds ('1:13' of '1:13:05').
+    Each such misread had the bot fetch food for a machine nowhere near free."""
+    t = text.replace("O", "0").replace("o", "0").replace("l", "1").replace("I", "1").strip()
+    if not re.fullmatch(r"[\d:;.,' ]+", t):
+        return False                        # not a timer at all
+    d = re.sub(r"\D", "", t)
+    if not d:
+        return False
+    cands = {_digits_seconds(d[:i] + "1" + d[i:]) for i in range(len(d) + 1)}
+    base = parse_timer(t)
+    if base is None:
+        base = _digits_seconds(d)
+    if base is not None and base < 3600:
+        cands.add(base + 3600)
+    if len(d) == 3 and int(d[0]) <= 2 and int(d[1:]) < 60:
+        cands.add(int(d[0]) * 3600 + int(d[1:]) * 60 + 30)
+    return any(c is not None and abs(c - expected_s) <= tol for c in cands)
+
+
 # prompt action texts --------------------------------------------------------
 ALLOWED_ACTIONS = {"Pull Lever", "Buy Food", "Insert"}
 FORBIDDEN_ACTION_WORDS = ("finish", "sandwich info", "robux", "buy robux", "purchase")

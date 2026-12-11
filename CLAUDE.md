@@ -93,9 +93,12 @@ packaging/build.sh                                              # build/dist/San
 - **`bot.py` – the main loop.** `Bot.step` decides what to do next:
   - Startup: camera reset, row scans, top scan.
   - Starts loaded-but-unstarted machines, then re-reads uncertain rows.
-  - Holding food: wait for its machine (trash it only if another machine frees much sooner).
+  - Holding food: wait for its machine. Trash it only when another machine frees within `trash_lookahead_s` and its own over `switch_margin_s` later. Failed looks alone never trash (live, that trashed food a minute before its machine freed, then bought it again).
+    - After a failed look (`NoFreeMachine` → `_no_free_machine`) nothing is tried before `held_retry_at`: 1, 5, 10, then 15 min.
+    - Food trashed after failed looks is not fetched again for 10 min (20, 40, 60 in a row: `not_before`).
   - Otherwise `trip()`: roll → buy → deliver.
   - When every machine is busy: learn a missing route, then pre-fetch the food whose machine frees first.
+  - `_confirm` reads a row again before acting on its timers (at most once per 2 min per row): before that pre-fetch (unless read within `confirm_fresh_s`), and before trashing food for that row (unless read within 60 s).
   - Recovery escalates: Reconnect → rejoin the private server (falls back to a public one) → optional Claude vision rescue (`rescue.py`, $1/day cap, off unless switched on in the app).
   - `--app`: run by the app. Its settings apply, the status pipe is on, hotkeys belong to the app, and stdin takes `p` / `r` / `q` / `s`.
   - **Never a runaway loop.** These guards exist because each was seen live:
@@ -113,7 +116,7 @@ packaging/build.sh                                              # build/dist/San
   - Home and the standard camera.
   - Roll, buy, collect, trash.
   - Rows and routes.
-  - Delivery: along a route, or by sight with the `servo` that steers on glowing machines.
+  - Delivery: along a route, or by sight with the `servo` that steers on glowing machines. Before the servo gives up it takes one look at rest (`_servo_last_look`): a prompt shows only a moment after the character stops, and live it gave up beside an empty board whose Insert prompt showed in the next frame.
   - `activate`: clicking the pulsing start part.
   - Scans and recovery.
   - It reports activity and events through `status`.
@@ -160,6 +163,7 @@ packaging/build.sh                                              # build/dist/San
   - `hotkeys.py`: a listen-only event tap for hotkeys and the user's real pointer.
   - `perms.py`: the three permissions.
   - `web/`: the pages (`index.html` with the user guide and setup flow, `overlay.html`, shared `common.js`).
+    - `SW.now` is the Mac's clock, uncorrected. A skew taken from each message made every countdown run behind the game when a hidden window delivered messages late.
 - **Packaging (`packaging/`):**
   - `sandwicher.py`: entry point; `--bot` runs the bot, `--selftest` checks the bundle.
   - `sandwicher.spec`: PyInstaller.
@@ -189,16 +193,38 @@ Yaw tracking (`Game._yaw_drag`):
 Rows:
 - `to_hub` walks from the lever to a fixed spot beside the sandwich (`layout.HUB_ROUTE`).
 - `read_row` matches the screens it sees to machines by expected x (max shift 0.04) and text height. On the toaster row it drops pan 1's screen using the grey-toaster-body test.
+- `apply_row` keeps a running machine's known timer when a much sooner reading is just a lost digit of it (`tm.misread_of`: "2:32" for 21:32, "6:25" for 1:06:25). "Free" is always taken.
 
 Routes:
-- `learn_a_route` runs when idle, empty-handed, at a running machine. From the hub it centres that machine's screen with drags, then walks with W until its prompt shows and its screen is the nearest straight ahead.
-- Stored as `{turn_pts, walk}`.
+- `learn_a_route` runs when idle, empty-handed, at a running machine whose timer no neighbour shares (within 45 s; their screens could not be told apart).
+  - From the hub it centres that machine's screen with drags (`_face_row_machine`; the hub look is kept as a row read via `_take_row`). A machine not running there is not walked to (no prompt shows empty-handed). If the screen it turned to shows another machine's known timer, the turn followed a neighbour: no walk.
+  - `_learn_walk` holds W until a machine prompt first shows, then steps on (`LEARN_STEP_S`), looking at rest after each step, until another machine's prompt takes over from k's. `_prompt_is` classes each look:
+    - `own`: the prompt's screen shows k's timer as just read from the hub;
+    - `other`: that screen says free or shows another machine's known timer, or k's screen is elsewhere in view;
+    - `hidden`: a prompt in the middle whose screen is hidden behind the character or unreadable (live, toaster 3's half-hidden screen read "2:06" and "315"), with k's screen nowhere else in view;
+    - `none`: no running machine's prompt.
+  - k's stretch runs from its first `own` look to its last (`learn_zone`): `hidden` looks before or after them may be a neighbour's prompt (live, toaster 5: toaster 4's prompt, then 0.4 s of hidden screens, then its own).
+  - The route's walk is 40 % into that stretch (`LEARN_AIM`): its start was seen walking in one go, its end only in steps, and a walk in one go carries further.
+  - Kept only if replays from the hub (home → hub → turn → walk) end at k's own (or hidden) prompt: the walk itself and one `LEARN_MARGIN_S` longer. If the longer one ends elsewhere, a walk half that margin shorter must end there instead, and is kept. A route stored only so it can be replayed is removed if the bot stops mid-check (live, a stop saved one unchecked).
+  - Live (2026-12-11): a machine's prompt shows only close up, and a toaster approached at a slant slides the character along its face to the next one. Toaster 3's prompt showed from ~1.15 to 1.73 s of walking, then toaster 4's; walks to pan 3 pass pans 4–5's prompts first. The old walk stopped at the first prompt (pans 2 and 3 at pan 4's), and then at the biggest screen in view, which was a neighbour beside the camera.
+  - Replays spread: the hub spot varies by about a stud between trips. Toaster 2's prompt showed from 0.96 to 1.25 s in steps; replays in one go ended at toaster 2 at 1.02 s (2 of 2), at 1.10 s one time in two, and at toaster 3 at 1.18 s (2 of 2).
+- Whose prompt is it (`prompt_owner`): seen from where the bot walks up, a machine's screen is the first one right of its prompt's E key (toasters +0.05..0.10 of the width; pans +0.04..0.19, their screens stand on the counter behind them; a neighbour's +0.35 or more).
+- Stored as `{turn_pts, walk}` (plus `fail`, the misses in a row). `ROUTES_VERSION` (game.py) drops routes learned before a check was added, with their strikes.
 - `deliver_row` prefers free machines with a learned route.
-- `deliver_to` replays a route, then checks for an "Insert" prompt, the glow, and that the nearest screen is straight ahead. If any check fails, `_route_failed` drops the route, delivers by sight, and queues a row re-read.
-- A machine with no route yet is delivered by sight from beside its row, and that is not counted as a failure. Only an existing route that fails counts; after two failures the route is never learned again (`route_fails`).
-- Learning counts as a failure only if it walked and found no prompt. If the machine's screen was not read from the hub (a passing misread; live, the next try worked), that machine waits 10 minutes (`_learn_later`) without a strike.
+- `deliver_to` replays a route, then checks for an "Insert" prompt and the glow (an empty machine that takes the food). If either fails, `_route_failed` counts a miss (`_route_miss`), delivers by sight, and queues a row re-read. A neighbour that is empty too may get the food: the row read after it rebooks it.
+- A route that misses once is kept (the walk's spread); a second miss in a row drops it and counts a strike. A delivery that the row read confirms clears its misses.
+- A "Finish Food" prompt at a route's end goes to `_at_running_machine`, which reads the prompt's own screen:
+  - "free", or a neighbour's known timer (`_timer_owner`): the route missed, and the food goes in by sight;
+  - k's timer: `MachineBusy`, unless an empty machine glows in view (then by sight, booked to another free slot until the row is read);
+  - hidden (behind the character and the food) or k's timer: k is taken as running, but if the row read that follows shows k free, the route missed (`_check_busy`).
+  - Live, taking every such stop as "k is running" left toaster 3 and pans 2–3 empty for hours while about 30 foods were trashed.
+- Every row delivery queues a re-read of the row (`rescan`; 5–7 s live). `_check_delivery` compares it with the delivery: food that went to a neighbour is a miss of the route, unless `deliver_to` already counted it (the loaded machine's CLICK sign off to the side). k's screen read with a digit lost ("29:47" for 1:29:47) confirms the delivery.
+- A machine with no route yet is delivered by sight from beside its row, and that is not counted as a failure. Only a dropped route is a strike (`route_fails`); after two, the route is never learned again.
+- A failed learning try (it walked, and k's own prompt never showed or the replays did not end there) is no strike: often it is the walk's spread (live, toasters 2 and 3 worked at the next try). That machine waits 10, 20, then 40 min (`learn_fails`, `_learn_later`); after `LEARN_TRIES` (4) failures it is left to sight.
+- If the machine's screen was not read from the hub (a passing misread) or the turn ended at a neighbour's screen, nothing was walked: that machine waits 10 minutes, uncounted.
 
-Boards still use the older approach: a 360° `scan_top` plus sight delivery.
+Boards still use the older approach: a 360° `scan_top` plus sight delivery. With no glow in view upstairs, the servo heads for the board under a free PLACE FOOD sign (`V.free_signs`, `BOARD_BELOW_SIGN`): the held food can hide a board's glow until the character is near it (live, a free board's sign was read by the scan and no glow showed on four trips; with the sign it went in at once). `scan_top` passes on every distinct reading, the surest first (`_surest_first`: read most often, then soonest), never cut to five beforehand: live, such a cut kept a stray "25:10" and dropped both reads of a board due in 66 min. With more readings than boards, `Scheduler._whole_view` keeps, in order: readings of boards started here (one each), free signs, other readings, then unread boards started here. A remembered timer never displaces what a screen shows; a reading that is a remembered timer with a digit lost counts as that board. Live, a bogus "5:24" displaced a free board.
+- One board seen from two sides can read a few seconds apart ("29:47" / "29:40"), beyond `_distinct`'s 3 s merge. Readings within 20 s of one matched to a board started here are that board. Live, two boards read twice each hid two free ones.
 
 ## Safety invariants (enforced in code, tested in `tests/test_safety.py`, `tests/test_rows.py`, `tests/test_app.py`)
 
@@ -228,6 +254,8 @@ Boards still use the older approach: a 360° `scan_top` plus sight delivery.
   - OCR drops colons ("11733" = 1:17:33); `classify_sign` accepts that form on machine screens only.
 - **Start parts:** a loaded machine's start part pulses green about every 1.2 s (toaster: bar on top; pan: knob in front; board: knife).
 - **Pans:** low enough to walk onto. A walk can overshoot one, so `activate` steps back when the part is not in view.
+- **Timers do not drift:** over the 10-hour run of 2026-12-11, predicted and read toaster/pan timers agreed within seconds across gaps of up to 200 min. A machine timer that looks off is a wrong belief (food booked to the wrong machine, or a misread).
+- **Held food and rows:** with food in hand, the toaster row view shows only toasters 1–2 (the food hides 3–5).
 - **Idle kick:** after 20 minutes idle (error 278) the bot clicks Reconnect.
 - **Rejoin:** the private-server deep link moves the running client to that server.
 - **Full screen on this Mac:** the window is 1512×949 at y 33, below the notch. Captures are still the full 1512×982 screen.
@@ -253,6 +281,7 @@ Boards still use the older approach: a 360° `scan_top` plus sight delivery.
 - **OCR memory:** building the CGImage with a bytes-backed `CGDataProviderCreateWithData` and no release callback leaked every image: about 6 MB per full-screen read, and macOS killed the app's bot after about 20 minutes. `ocr._to_cgimage` uses an `NSData` provider instead (flat about 250 MB). Measure RSS over 100+ calls when touching this code.
   - The `NSData` must be created with `alloc().initWithBytes_length_`. `dataWithBytes_length_` is autoreleased, so outside a pool it piles up just the same (900 MB over 40 full screens).
   - `frontmost_is_roblox` leaked about 0.3 MB per 1000 calls without a pool.
+- **Notification banners:** while one shows (or slides away), Notification Center has a transparent window over the whole screen (layer 21, 1512×982). It is not a dialog: taken for one, every "a dialog covers Roblox" notification set off the next wait (2026-12-11). That notification is now sent at most once per 10 minutes.
 - **Screen-recording re-confirmation:** macOS periodically shows a UserNotificationCenter dialog (layer 8, centred) asking to let the capturing app "bypass the system private window picker".
   - It names the responsible app (VS Code when run from the editor).
   - It covers the lever prompt and does not take focus.

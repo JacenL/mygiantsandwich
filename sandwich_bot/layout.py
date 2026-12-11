@@ -60,7 +60,30 @@ ROW_MIN_H = 0.010                    # shorter text is a far-away plot's screen
 
 # routes from the hub: turn to face the machine, then walk straight at it
 WALK_MAX_S = 3.5                     # learning: give up when no prompt shows by then
-WALK_EXTRA_S = 0.12                  # keep walking this long after the prompt first shows
+# A machine's prompt shows only close up, and a toaster approached at a slant then
+# slides the character along its face to the next one (live, toaster 3: its prompt
+# from ~1.0 to ~1.6 s of walking, then toaster 4's). Learning steps through that
+# stretch, looking at rest after each step, and keeps its middle.
+LEARN_STEP_S = 0.1                   # learning: W held per step once a prompt shows
+LEARN_LOOKS = 14                     # ... looks at rest, at most
+# A prompt floats over its own machine; seen from where the bot walks up, that
+# machine's screen is the first one right of the prompt's E key: toasters
+# +0.05..0.10 of the width (screen on the front), pans +0.04..0.19 (screen on the
+# counter behind the pan); a neighbour's screen further right is +0.35 or more
+# (measured live at the ends of walks, 2026-12-11).
+PROMPT_SCREEN_LEFT = 0.03
+PROMPT_SCREEN_RIGHT = 0.25
+# ... and the screen of the machine the character stands at is often hidden behind
+# the character, in the middle of the view: a prompt with no screen by it whose
+# E key + PROMPT_SCREEN_DX is within HIDDEN_BAND of the middle has its screen there
+PROMPT_SCREEN_DX = 0.07
+HIDDEN_BAND = 0.12
+LEARN_TIMER_TOL = 20.0               # learning: k's screen shows the timer just read from the hub, +-
+LEARN_AIM = 0.4                      # learning: walk this far into k's stretch (0 = its start)
+LEARN_MARGIN_S = 0.06                # learning: a replay this much longer must end at k's too (else shortened by half)
+BOARD_BELOW_SIGN = 0.15              # by sight upstairs: a free board lies about this far (of the height) below its sign
+LEARN_TRIES = 4                      # learning: failed tries (10, 20, 40 min apart) before a machine is left to sight
+AHEAD_ROI = (0.0, 0.11, 0.885, 0.85)  # machine screens near the character (paid buttons excluded)
 CENTER_TOL = 0.025                   # machine screen this close to the middle counts as faced
 
 # Tilt reset without seeing anything: the game stops the camera at a fixed angle

@@ -349,6 +349,13 @@ def machine_targets(frame: Frame, machine: str, cfg: dict, unsigned_ok: bool = F
     return out
 
 
+def free_signs(frame: Frame, machine: str) -> list:
+    """Readable free-machine signs of this type in view ('PLACE FOOD' upstairs),
+    the biggest (nearest) first."""
+    out = [b for b in frame.text if _is_free_sign(b.text, machine) and not _whiteish(frame.img, b)]
+    return sorted(out, key=lambda b: -(b.y1 - b.y0))
+
+
 def green_parts(frame: Frame, cfg: dict) -> list[Blob]:
     """Solid green parts in view, biggest first. A loaded but unstarted pan's
     knob glows solid green (measured live: H 55-63, S 100-150, V 100-160) until

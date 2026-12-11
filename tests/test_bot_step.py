@@ -11,8 +11,8 @@ NOW = 100_000.0
 
 
 class Calls(list):
-    def __call__(self, *a):
-        self.append(a)
+    def __call__(self, *a, **kw):
+        self.append(a + ((kw,) if kw else ()))
 
 
 @pytest.fixture
@@ -25,6 +25,9 @@ def b(tmp_path, monkeypatch):
     o.once_done = set()
     o.started_up = True
     o.held_failures = 0
+    o.held_retry_at = 0.0
+    o.not_before, o.fetch_blocks, o.confirmed = {}, {}, {}
+    o._dialog_notified = 0.0
     o.game = types.SimpleNamespace(scan_ground=lambda: None, scan_top=lambda: None, scan=lambda m: None,
                                    pending={"toaster": set(), "pan": set(), "board": set()}, rescan=set(),
                                    scanned_at={"toaster": NOW, "pan": NOW}, row_expected=lambda m: None)
@@ -103,6 +106,93 @@ def test_an_unreadable_row_recheck_is_not_retried_at_once(b):
     assert calls == ["toaster", "pan"]                   # each row tried once, then left for later
     assert b.idle_until                                  # and the bot went on to wait
 
+
+
+def test_a_failed_look_waits_for_its_recheck(b):
+    """Live: the held raspberry's pans were read free again at once after each
+    failed delivery, and the bot walked to the same running pan every 16 s for
+    22 minutes. Now nothing is tried again before the recheck time."""
+    looked = []
+    b.game.scan = lambda m: looked.append(m)
+    b.held_failures, b.held_retry_at = 1, NOW + 300
+    b.sched.slots["toaster"][0] = NOW - 10               # read 'free' again
+    b.step()
+    assert not looked and not b.trip
+    assert b.idle_until == [(NOW + 300,)]
+    b.held_retry_at = NOW - 1                            # due: look, then go
+    b.step()
+    assert looked == ["toaster"] and b.trip == [({"strudel"},)]
+
+
+def test_failed_looks_pace_out(b):
+    b.holding = "strudel"
+    for want in (60, 300, 600, 900, 900):
+        b._no_free_machine("toaster")
+        assert b.held_retry_at == NOW + want
+    assert b.held_failures == 5
+    b.holding = None                                     # a new food starts afresh
+    assert b.held_failures == 0 and b.held_retry_at == 0.0
+
+
+def test_failed_looks_alone_never_trash_food_whose_machine_frees_as_soon(b):
+    """Live (12:14): 'no free toaster found 3 times' trashed a strudel about a
+    minute before its toaster freed; then a strudel was bought again."""
+    b.held_failures = 3
+    b.sched.slots["toaster"][1] = NOW + 150
+    b.sched.slots["board"][0] = NOW + 60
+    b.step()
+    assert not b._drop_held
+
+
+def test_food_trashed_for_want_of_a_machine_is_not_fetched_again_at_once(b, monkeypatch):
+    """Live: raspberry was bought and trashed 27 times in two hours."""
+    monkeypatch.setattr(B.V, "holding_food", lambda fr: True)
+    trashed = []
+    b.game.home = lambda: None
+    b.game.trash = lambda why: trashed.append(why) or True
+    b.held_failures = 2
+    B.Bot._drop_held(b, "no free toaster found")
+    assert trashed and b.holding is None
+    assert b.not_before["strudel"] == NOW + 600
+    b.sched.slots["toaster"][0] = NOW - 10               # a toaster reads free again
+    assert "strudel" not in b._wanted_keys(NOW)
+    assert "strudel" not in {f.key for f in b._foods()}
+    assert "strudel" in b._wanted_keys(NOW + 601)
+    b.holding, b.held_failures = "strudel", 1
+    B.Bot._drop_held(b, "again")
+    assert b.not_before["strudel"] == NOW + 1200         # longer each time in a row
+    # trashed for another food that frees sooner (no failed look): no block
+    b.holding = "raspberry"
+    B.Bot._drop_held(b, "a toaster frees first")
+    assert "raspberry" not in b.not_before
+
+
+def test_the_row_that_frees_first_is_read_before_fetching_for_it(b):
+    """A misread or a delivery booked to the wrong machine had food fetched for a
+    machine an hour from free. Its row is read first unless read lately."""
+    reads = []
+    b.holding = None
+    b.game.row_expected = lambda m: [0.1] * 5 if m in ("toaster", "pan") else None
+    b.game.scanned_at = {"toaster": NOW - 1000, "pan": NOW}
+    b.game.scan_row = lambda m: reads.append(m)
+    b.game.learn_a_route = lambda now: False
+    b.sched.slots["toaster"][0] = NOW + 100              # frees first
+    b.step()
+    assert reads == ["toaster"] and not b.trip
+    b.step()                                             # read just now: fetch
+    assert reads == ["toaster"] and b.trip == [({"strudel"}, {"deliver": False})]
+
+
+def test_the_other_row_is_read_before_trashing_for_it(b):
+    reads = []
+    b.game.row_expected = lambda m: [0.1] * 5 if m in ("toaster", "pan") else None
+    b.game.scanned_at = {"toaster": NOW, "pan": NOW - 1000}
+    b.game.scan_row = lambda m: reads.append(m)
+    b.sched.slots["pan"][2] = NOW + 30                   # a pan about to free, read long ago
+    b.step()
+    assert reads == ["pan"] and not b._drop_held
+    b.step()                                             # still so: trash
+    assert reads == ["pan"] and len(b._drop_held) == 1
 
 
 # ------------------------------------------------------------ runaway guards

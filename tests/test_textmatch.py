@@ -79,3 +79,19 @@ def test_short_name_with_a_stray_trailing_stroke():
     assert tm.match_food("Kiwi|")[0] == "kiwi"
     for other in ("Kiwis", "Kiwila", "Lkiwi", "Kiw"):
         assert tm.match_food(other)[0] is None, other
+
+
+def test_misread_of_a_known_timer():
+    """Timer readings far sooner than the known timer that a lost digit explains
+    (each was seen live and had the bot fetch food for a machine not near free)."""
+    assert tm.misread_of("2:32", 21 * 60 + 32)              # a thin '1' lost
+    assert tm.misread_of("5:42", 51 * 60 + 42)
+    assert tm.misread_of("6:25", 3600 + 6 * 60 + 25)        # the hour lost
+    assert tm.misread_of("1:13", 3600 + 13 * 60 + 20)       # hours:minutes, seconds cut off
+    assert tm.misread_of("1:17", 77 * 60 + 48)
+    # real changes, and texts that are no timer
+    assert not tm.misread_of("2:32", 40 * 60)
+    assert not tm.misread_of("43:48", 50 * 60)
+    assert not tm.misread_of("12:00", 30 * 60)
+    assert not tm.misread_of("INSERT FOOD", 600)
+    assert not tm.misread_of("", 600)
