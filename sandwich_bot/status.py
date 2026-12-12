@@ -90,7 +90,8 @@ class Status:
             d["stats"] = {k: (dict(v) if isinstance(v, dict) else v) for k, v in s.stats.items()}
             d["holding"] = s.learned.get("holding")
             routes = s.learned.get("routes", {})
-            d["routes"] = {m: sorted(int(k) for k in (routes.get(m) or {})) for m in ("toaster", "pan")}
+            d["routes"] = {m: sorted(int(k) for k in (routes.get(m) or {})) for m in ("toaster", "pan", "board")}
+            d["boards_positional"] = s.learned.get("boards_positional") == 1
         g = self.game
         if g is not None:
             d["pending"] = {m: sorted(v) for m, v in g.pending.items()}

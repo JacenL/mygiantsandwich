@@ -31,6 +31,7 @@ def b(tmp_path, monkeypatch):
     o.game = types.SimpleNamespace(scan_ground=lambda: None, scan_top=lambda: None, scan=lambda m: None,
                                    pending={"toaster": set(), "pan": set(), "board": set()}, rescan=set(),
                                    scanned_at={"toaster": NOW, "pan": NOW}, row_expected=lambda m: None)
+    o.game.mapped = lambda m: o.game.row_expected(m) is not None
     o.idle_until, o.trip, o._drop_held = Calls(), Calls(), Calls()
     # every machine busy for an hour unless a test says otherwise
     for m in o.sched.slots:
@@ -103,7 +104,8 @@ def test_an_unreadable_row_recheck_is_not_retried_at_once(b):
     b.step()
     b.step()
     b.step()
-    assert calls == ["toaster", "pan"]                   # each row tried once, then left for later
+    b.step()
+    assert calls == ["toaster", "pan", "board"]          # each row tried once, then left for later
     assert b.idle_until                                  # and the bot went on to wait
 
 

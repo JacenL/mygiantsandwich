@@ -38,9 +38,10 @@ class Clock:
 
 
 class FakeGame:
-    def __init__(self, sched, clk, rng, truth, faults, noise):
+    def __init__(self, sched, clk, rng, truth, faults, noise, boards_mapped=False):
         self.sched, self.clk, self.rng, self.truth = sched, clk, rng, truth
         self.faults, self.noise = faults, noise
+        self.boards_mapped = boards_mapped
         self.pending = {m: set() for m in TYPES}
         self.rescan = set()
         self.scanned_at = {}
@@ -49,7 +50,10 @@ class FakeGame:
         self.done = {f.key: 0 for f in FOODS.values()}
 
     def row_expected(self, m):
-        return [0.1] * N if m in ("toaster", "pan") else None
+        return [0.1] * N if m in ("toaster", "pan") or (m == "board" and self.boards_mapped) else None
+
+    def mapped(self, m):
+        return self.row_expected(m) is not None
 
     def _read(self, m):
         now = self.clk.t
@@ -64,7 +68,7 @@ class FakeGame:
         self.clk.sleep(6)
 
     def scan(self, m):
-        if m == "board":
+        if not self.mapped(m):
             self.scan_top()
         else:
             self._read(m)
@@ -127,7 +131,7 @@ class FakeGame:
         m = food.machine
         self.clk.sleep(8)
         free = [k for k in range(N) if self.truth[m][k] <= self.clk.t]
-        if m == "board":
+        if not self.mapped(m):
             if not free:
                 raise NoFreeMachine(m)
             r = self._put(m, free[0], food)
@@ -163,7 +167,7 @@ class FakeGame:
         raise NoFreeMachine(m)
 
 
-def simulate(tmp_path, monkeypatch, hours, seed, faults=False, noise=0.0):
+def simulate(tmp_path, monkeypatch, hours, seed, faults=False, noise=0.0, boards_mapped=False):
     rng = random.Random(seed)
     clk = Clock(T0)
     monkeypatch.setattr(B, "time", clk)
@@ -173,7 +177,7 @@ def simulate(tmp_path, monkeypatch, hours, seed, faults=False, noise=0.0):
     sched = scheduler.Scheduler(str(tmp_path / f"sim{seed}.json"))
     for m in TYPES:
         sched.slots[m] = [None] * N
-    game = FakeGame(sched, clk, rng, truth, faults, noise)
+    game = FakeGame(sched, clk, rng, truth, faults, noise, boards_mapped)
     monkeypatch.setattr(B, "V", types.SimpleNamespace(holding_food=lambda fr: game.held is not None,
                                                       read_balance=lambda fr: 1e18))
     b = B.Bot.__new__(B.Bot)
@@ -227,3 +231,13 @@ def test_a_route_to_a_neighbour_and_misreads_cause_no_loop(tmp_path, monkeypatch
     assert min(r.share.values()) > 0.85, r.share
     assert r.most_per_min <= 10 and r.mismatches == 0
     assert r.trashed <= 12
+
+
+@pytest.mark.parametrize("seed", [5, 6])
+def test_boards_told_apart_keep_every_machine_busy(tmp_path, monkeypatch, seed):
+    """Boards with their own slots and routes (read from the arrival spot), like
+    the rows: the same decisions keep all 15 machines busy."""
+    r = simulate(tmp_path, monkeypatch, hours=12, seed=seed, boards_mapped=True)
+    assert min(r.share.values()) > 0.9, r.share
+    assert r.trashed == 0 and r.mismatches == 0
+    assert r.most_per_min <= 10 and r.idle < 0.1

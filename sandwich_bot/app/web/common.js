@@ -96,7 +96,8 @@
   SW.live = () => ["starting", "running", "paused", "stopping"].includes(SW.state.bot.phase) && SW.state.status && SW.state.status.slots;
 
   /* Every machine's state: unknown | open | cooking | loaded, with time left. Toasters
-     and pans are numbered along their row; boards are not told apart (sorted). */
+     and pans are numbered along their row, boards from the left as seen where the
+     floor button lands (older bots did not tell boards apart: sorted then). */
   SW.machines = () => {
     const st = SW.state, live = SW.live();
     const src = live ? st.status : st.state;
@@ -119,10 +120,10 @@
           o.left = r - now;
           o.progress = Math.min(1, Math.max(0, 1 - o.left / SW.COOK[m.key]));
         }
-        if (tgt && tgt.machine === m.key && tgt.k === k && m.key !== "board") o.target = true;
+        if (tgt && tgt.machine === m.key && tgt.k === k && (m.key !== "board" || src.boards_positional)) o.target = true;
         return o;
       });
-      if (m.key === "board") {
+      if (m.key === "board" && !src.boards_positional) {
         const rank = { open: 0, loaded: 1, cooking: 2, unknown: 3 };
         list = list.slice().sort((a, b) => rank[a.state] - rank[b.state] || (a.left || 0) - (b.left || 0))
           .map((o, i) => Object.assign(o, { k: i }));

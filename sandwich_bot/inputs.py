@@ -26,6 +26,28 @@ KEY = {
     "pageup": 116, "pagedown": 121,
     "period": 47,   # ONLY used to close Roblox's emote wheel, which '.' toggles
 }
+# keys that walk the character (the Left/Right arrows only turn the camera)
+MOVE_KEYS = {KEY["w"], KEY["a"], KEY["s"], KEY["d"], KEY["up"], KEY["down"]}
+
+# While Roblox is in front, macOS stretches the bot's short sleeps (timer coalescing
+# for a background process; neither thread QoS nor an NSProcessInfo activity
+# changed it). Measured 2026-12-11: sleep(0.015) took 60-115 ms. So the end of a
+# timed key hold or drag step is a busy wait of at most this long.
+SPIN_S = 0.13
+
+
+def precise_sleep(s: float, check=None) -> None:
+    """Sleep ``s`` seconds to within a millisecond: coarse sleeps, then a busy
+    wait for the last ``SPIN_S``. ``check()`` runs every slice (it may raise)."""
+    end = time.perf_counter() + s
+    while True:
+        left = end - time.perf_counter()
+        if left <= 0:
+            return
+        if check is not None:
+            check()
+        if left > SPIN_S:
+            time.sleep(min(0.02, left - SPIN_S))
 F8, F9 = 100, 101
 KEY_P, KEY_Q = 35, 12   # with Control+Option: pause/resume, quit
 # never sent under any circumstances (Enter could confirm a Buy button, Space
@@ -92,6 +114,9 @@ class Inputs:
         self._src = Quartz.CGEventSourceCreate(Quartz.kCGEventSourceStateHIDSystemState)
         self._held: set[int] = set()
         self.last_post = 0.0
+        # movement-key presses and clicks so far: what can move the character (the
+        # Home and floor buttons are clicks); E presses and camera drags cannot
+        self.moves = 0
         self.posted: list[tuple] = []    # record of events (used by tests)
         self.focus_check = None          # callable -> bool (is Roblox frontmost?)
         self._focus_ok_until = 0.0
@@ -115,6 +140,8 @@ class Inputs:
         self.posted.append(desc)
         if len(self.posted) > 500:
             del self.posted[:250]
+        if desc[0] == "down" or (desc[0] == "key" and desc[2] and desc[1] in MOVE_KEYS):
+            self.moves += 1
         if not self.dry:
             Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
         self.last_post = time.time()
@@ -177,16 +204,14 @@ class Inputs:
                 self._key(c, False)
 
     def _sleep(self, s: float):
-        """Sleep in small slices so a pause/stop interrupts held keys quickly."""
-        end = time.time() + s
-        while True:
-            left = end - time.time()
-            if left <= 0:
-                return
-            if self.ctl.stopped.is_set() or self.ctl.paused.is_set():
-                self.release_all()
-                self.ctl.check()
-            time.sleep(min(0.02, left))
+        """Sleep in small slices so a pause/stop interrupts held keys quickly, and
+        end on time (``precise_sleep``): a key hold's length is a route's walk."""
+        precise_sleep(s, self._check_held)
+
+    def _check_held(self):
+        if self.ctl.stopped.is_set() or self.ctl.paused.is_set():
+            self.release_all()
+            self.ctl.check()
 
     # -------------------------------------------------------------- mouse
     def to_points(self, x_px: float, y_px: float, frame_w: int, frame_h: int) -> tuple[float, float]:
@@ -219,11 +244,13 @@ class Inputs:
         self.click(nx * self.Wp, ny * self.Hp, **kw)
 
     def right_drag(self, dx_pts: float, dy_pts: float = 0.0, steps: int = 12, at=(0.70, 0.62),
-                   step_pts: int = 10):
+                   step_pts: int = 60):
         """Turn the Roblox camera: hold the right button and move by (dx, dy) points
         (dy > 0 tilts it to look further down). Starts at ``at`` (normalised): open
         3D view -- over the chat window (top left) or a prompt panel Roblox ignores
-        the drag (measured live), and the right-side paid buttons are never touched."""
+        the drag (measured live), and the right-side paid buttons are never touched.
+        The size of the steps does not matter: live, 600 points in 10-, 40-, 120-,
+        300- and 600-point steps all turned the camera exactly as far (2026-12-11)."""
         self.ctl.check()
         self._ensure_focus()
         if self.in_no_click(*at):

@@ -177,14 +177,51 @@ def test_runner_only_runs_known_jobs():
 def test_home_skips_the_teleport_when_nothing_moved(g, frame):
     feed(g, frame, "rasp_back_home")
     g.guard = lambda fr=None: g.snap()
-    g._home_post = g.inp.last_post
+    g._home_post, g._home_moves = g.inp.last_post, g.inp.moves
     g.home()
     assert g.inp.posted == []                      # no Home click, no camera turn
+    g.inp.tap("e", 0.0)                            # pulling the lever or buying moves nobody
+    g.home()
+    assert all(e[0] == "key" and e[1] == KEY["e"] for e in g.inp.posted)
     clicks = []
     g.inp.click_norm = lambda *a, **k: clicks.append(a)
-    g.inp.tap("w", 0.0)                            # something was sent since: the full Home runs
+    g.inp.tap("w", 0.0)                            # a step since: the full Home runs
     g.home()
     assert clicks                                  # it clicked Home this time
+
+
+def test_home_trusts_a_tracked_camera_when_food_hides_the_plate(g, frame):
+    """After buying, nothing moved the character, but the food in hand hides the
+    plate. Home is not clicked again (live, every delivery teleported a second
+    time and waited 1 s); drags since are turned back exactly."""
+    feed(g, frame, "rasp_back_home")
+    g.guard = lambda fr=None: g.snap()
+    g._plate_x = lambda fr: None                   # hidden by the food in hand
+    g._yaw_drag = 0
+    g._home_post, g._home_moves = g.inp.last_post, g.inp.moves
+    g.inp.tap("e", 0.0)                            # bought
+    g.home()
+    g.yaw_drag(120)
+    g.home()
+    assert sum(e[1] for e in g.inp.posted if e[0] == "rdrag") == 0 and g._yaw_drag == 0
+    assert not any(e[0] == "down" for e in g.inp.posted)     # never clicked Home
+    # a click (the floor button, say) moves the character: Home is clicked again
+    clicks = []
+    g.inp.click_norm = lambda *a, **k: clicks.append(a)
+    g.inp.click(g.inp.Wp * 0.5, g.inp.Hp * 0.5)
+    g.home()
+    assert clicks
+
+
+def test_only_movement_keys_and_clicks_count_as_moves(g):
+    m0 = g.inp.moves
+    g.inp.tap("e", 0.0)
+    g.inp.right_drag(50, 0)
+    g.inp.hold(["right"], 0.0)                     # turns the camera only
+    assert g.inp.moves == m0
+    g.inp.hold(["w", "d"], 0.0)
+    g.inp.click(g.inp.Wp * 0.5, g.inp.Hp * 0.5)
+    assert g.inp.moves == m0 + 3
 
 
 def test_quick_lever_check_matches_only_the_same_prompt(frame):
@@ -325,3 +362,36 @@ def test_no_recovery_or_rejoin_under_a_dialog(g, monkeypatch):
     with pytest.raises(ScreenBlocked):
         g.rejoin()
     assert not quits
+
+
+@pytest.mark.parametrize("name, plate", [("home_view_standard", 0.503), ("after_home_2", 0.611),
+                                         ("after_home_1", 0.455), ("rasp_back_home", 0.493)])
+def test_the_lever_prompt_tells_where_a_hidden_plate_is(g, frame, monkeypatch, name, plate):
+    """Food in hand hides the plate at Home. The 'Pull Lever' prompt then tells
+    where it is (live, every restart with food in hand left the camera unsquared:
+    no route could be used, and the food went by sight or nowhere)."""
+    from sandwich_bot import vision as V
+    monkeypatch.setattr(V, "find_collect", lambda f: None)
+    monkeypatch.setattr(V, "read_label", lambda f: None)
+    x = g._plate_x(frame(name))
+    assert g._plate_src == "prompt" and x == pytest.approx(plate, abs=0.012)
+
+
+def test_squaring_on_the_plate_learns_where_the_prompt_is(g, frame):
+    f = frame("home_view_standard")
+    g._learn_prompt_x(f, 0.503 - 0.5)
+    assert g.sched.learned["prompt_x_square"] == pytest.approx(0.470, abs=0.003)
+
+
+def test_an_empty_board_takes_the_kiwi_when_its_glow_is_hidden(g, frame):
+    """Holding a kiwi at a board: the Insert prompt shows, the board's glow does
+    not (the food in hand hides it), and the prompt's own screen says PLACE FOOD
+    -- which only boards say. Live, the bot passed an empty board by for want of
+    the glow. Other food still needs the glow."""
+    from sandwich_bot import vision as V
+    from sandwich_bot.config import FOODS
+    f = frame("kiwi_insert_prompt")
+    p = V.find_prompt(f)
+    assert p.action == "Insert" and not V.glow_at(f, g.cfg, p.x, p.y)
+    assert g._takes_food(f, p, FOODS["kiwi"])
+    assert not g._takes_food(f, p, FOODS["strudel"])

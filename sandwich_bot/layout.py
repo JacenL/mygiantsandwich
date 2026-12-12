@@ -30,11 +30,14 @@ TURN_DEG_PER_S = 133.0       # arrow-key camera turn rate (a full circle in 2.7 
 # ----------------------------------------------------------------------- hubs
 # key holds from the lever (camera squared on the plate). The sideways step ends
 # against the lever spot's wall (0.5 s and 1.0 s land on the same place).
+# (the sideways 0.6 s steps end against a wall; the others were measured with key
+# holds that ran ~0.05 s long, before ``inputs.precise_sleep``, hence the 0.05s)
 HUB_ROUTE = {
-    "toaster": (("a", 0.6), ("w", 1.0)),
+    "toaster": (("a", 0.6), ("w", 1.05)),
     # one step further right: from beside the plate the sandwich's flag hides pan 2
-    "pan": (("d", 0.6), ("w", 1.0), ("d", 0.4)),
+    "pan": (("d", 0.6), ("w", 1.05), ("d", 0.45)),
 }
+HOLD_OVERRUN_S = 0.05        # routes stored before ``precise_sleep``: their walks ran this much longer
 MACHINE_SIDE = {"toaster": "left", "pan": "right"}
 
 # camera turn at the hub before reading the row: a right-drag of this many points
@@ -58,6 +61,34 @@ ROW_HEIGHTS: dict[str, list[float]] = {
 ROW_ROI = (0.0, 0.15, 0.885, 0.65)   # the screens' band in a hub view (paid buttons excluded)
 ROW_MIN_H = 0.010                    # shorter text is a far-away plot's screen
 
+# Upstairs, the floor button lands the character on one spot, facing the same way
+# every time (the camera's yaw carries over: squared at Home, the view on arrival
+# was the same on every trip, 2026-12-11). That spot is the boards' hub. From
+# there the five boards stand round a curved counter: board 1 far to the left,
+# board 3 just ahead, board 5 far to the right (about 85 degrees to each side; a
+# full turn of the camera is ~4600 drag points). The sandwich and its hole are
+# behind the spot. Their screens are read in three views: (drag from the arrival
+# yaw, where each board's screen sits in that view, board 0 first).
+BOARD_VIEWS = (
+    (0, {2: 0.498}),
+    (-700, {0: 0.209, 1: 0.536}),
+    (700, {3: 0.461, 4: 0.789}),
+)
+# The knife sweeps over a board's screen as it cuts and hides or changes the
+# leading digit for seconds at a time (live, 15 looks in 4 s: '3:18' eleven times,
+# the true '8:18' four times in a row; '0:40' for 10:40). So a board's timer counts
+# when BOARD_READS looks at least BOARD_READ_SPAN s apart agree, or, when the looks
+# differ but agree on the seconds (the knife never hides those), as the longest and
+# then largest reading. At most BOARD_LOOKS looks, BOARD_LOOK_GAP s apart.
+BOARD_READS = 3
+BOARD_READ_SPAN = 0.8
+BOARD_LOOKS = 6
+BOARD_LOOK_GAP = 0.25
+# A board's screen is also a progress bar (``V.board_fill``; live, within ~2.5 % of
+# elapsed / 105 min). A timer read off by more than this share of the cook time is
+# the knife's doing; with the bar read, two looks that agree settle a board.
+BAR_TOL = 0.04
+
 # routes from the hub: turn to face the machine, then walk straight at it
 WALK_MAX_S = 3.5                     # learning: give up when no prompt shows by then
 # A machine's prompt shows only close up, and a toaster approached at a slant then
@@ -73,6 +104,22 @@ LEARN_LOOKS = 14                     # ... looks at rest, at most
 # (measured live at the ends of walks, 2026-12-11).
 PROMPT_SCREEN_LEFT = 0.03
 PROMPT_SCREEN_RIGHT = 0.25
+# A board's screen stands up behind the board, high above its prompt, and walked up
+# to from the upstairs hub it is on either side of the E key: boards 4 and 5 have it
+# 0.10-0.23 of the width to the left and 0.25-0.50 of the height up (live,
+# 2026-12-11, as the prompt sinks while the character closes in). The next board's
+# screen is far off to the side, so a board's is the nearest one within these.
+BOARD_SCREEN_DX = 0.25
+BOARD_SCREEN_DY = 0.6
+# A CLICK sign out of view after a route's walk is looked for by tracked drags this
+# far from where the walk ended, in this order: right round to behind, then the left
+# side (a full turn is ~4600 points, the view ~1500 wide, so these cover the circle).
+# Live, toaster 5's was out of view every time, and further than 900 points either
+# side (2026-12-12: looks at +-450 and +-900 missed it); the arrow-key sweep found it
+# turning right for 9-11 steps (14-18 s) and lost the tracked yaw. A route remembers
+# the turn that centred its sign (``face``) when at least FACE_MIN_PTS.
+SIGN_LOOK_PTS = (600, 1200, 1800, 2300, -600, -1200, -1800)
+FACE_MIN_PTS = 150
 # ... and the screen of the machine the character stands at is often hidden behind
 # the character, in the middle of the view: a prompt with no screen by it whose
 # E key + PROMPT_SCREEN_DX is within HIDDEN_BAND of the middle has its screen there
@@ -85,6 +132,7 @@ BOARD_BELOW_SIGN = 0.15              # by sight upstairs: a free board lies abou
 LEARN_TRIES = 4                      # learning: failed tries (10, 20, 40 min apart) before a machine is left to sight
 AHEAD_ROI = (0.0, 0.11, 0.885, 0.85)  # machine screens near the character (paid buttons excluded)
 CENTER_TOL = 0.025                   # machine screen this close to the middle counts as faced
+SIGN_CENTRE_TOL = 0.2                # starting: a CLICK sign this close to the middle needs no turn
 
 # Tilt reset without seeing anything: the game stops the camera at a fixed angle
 # when it looks up (its pitch is clamped), so a long drag up lands at the same tilt
@@ -97,5 +145,10 @@ TILT_FROM_TOP_DEFAULT = 1282  # until learned (learned["tilt_from_top_pts"])
 # the lever's prompt as the tilt reference at Home when food on the pedestal hides
 # the Collect label (fixtures: y 0.537-0.543 in the standard view)
 PROMPT_Y = 0.540
+# the plate hidden by food in hand: the lever prompt's x at Home in the standard
+# view (squared; learned as learned["prompt_x_square"]) and how much further the
+# plate moves than the prompt when the camera turns (fixtures: 2.8-3.6)
+PROMPT_X_SQUARE = 0.470
+PLATE_PER_PROMPT_X = 3.3
 PROMPT_Y_TOL = 0.005
 PROMPT_PER_PT = 0.000214

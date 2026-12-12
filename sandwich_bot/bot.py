@@ -263,7 +263,11 @@ class Bot:
         # money is rarely short: only walk to the Collect pad when the balance is low
         # misreads lose digits or the suffix ('37.78Qa' as '37.7B'), so a single low
         # reading proves nothing: the best of three must be low
-        reads = [b for b in (V.read_balance(g.snap()) for _ in range(3)) if b is not None]
+        # one look at the balance; two more only when it seems low (a misread
+        # must not send it collecting)
+        reads = [b for b in (V.read_balance(g.snap()),) if b is not None]
+        if not reads or reads[0] < self.cfg["collect_below"]:
+            reads += [b for b in (V.read_balance(g.snap()) for _ in range(2)) if b is not None]
         bal = max(reads) if reads else None
         if bal is not None:
             self.status.set(balance=bal)
@@ -323,7 +327,7 @@ class Bot:
             self.game.normalize_camera("startup")
             if not self.args.skip_scan:
                 self.game.scan_ground()
-                self.game.scan_top()
+                self.game.scan("board")
             self.started_up = True
             if not self.ctl.paused.is_set():
                 self.status.set(state="running")
@@ -332,13 +336,15 @@ class Bot:
         # walked to with the camera squared on the plate, which held food hides:
         # with food in hand that waits until it is delivered
         if not self.holding:
-            for m in ("toaster", "pan"):
-                if self.game.pending[m]:
+            for m in ("toaster", "pan", "board"):
+                if self.game.pending[m] and self.game.mapped(m):
                     self.game.start_pending_row(m)
                     return
             # a row whose machines may be mixed up (e.g. after a delivery found by sight)
             for m in list(self.game.rescan):
+                t0 = time.time()
                 self.game.scan(m)
+                log.info("re-read the %s row in %.1f s", m, time.time() - t0)
                 if m in self.game.rescan:          # could not be read now: not again at once
                     self.game.rescan.discard(m)
                     self.game.scanned_at[m] = 0.0  # ...but soon (the idle recheck)
@@ -393,7 +399,7 @@ class Bot:
                 nm = self.sched.next_machine(food.machine, now)
                 self.status.activity(f"Holding {food.name} until a {status.MACHINE_NAME[food.machine].lower()} "
                                      f"is free", wait_until=wake,
-                                     target=(food.machine, nm[0]) if nm and food.machine != "board" else None)
+                                     target=(food.machine, nm[0]) if nm and self.game.mapped(food.machine) else None)
                 self.idle_until(wake)
                 return                           # decide again with fresh times
             self.trip({food.key})
@@ -434,8 +440,8 @@ class Bot:
         instead of leaving a machine idle for an hour."""
         g = self.game
         retry = self.__dict__.setdefault("_recheck_retry", {})
-        for m in ("toaster", "pan"):
-            if g.row_expected(m) is not None and now - g.scanned_at.get(m, 0) > self.T["row_recheck_s"] \
+        for m in ("toaster", "pan", "board"):
+            if g.mapped(m) and now - g.scanned_at.get(m, 0) > self.T["row_recheck_s"] \
                     and now >= retry.get(m, 0):
                 if g.scan_row(m) is None:
                     # unreadable now (held food hides the plate the camera is squared
@@ -463,11 +469,12 @@ class Bot:
         """A decision rests on this machine type's timers (fetching its food, or
         trashing other food for it): read its row again first, unless it was read
         within ``fresh_s`` -- then a misread or food booked to the wrong machine
-        costs nothing. Rows only (boards are read at each look upstairs), and one
-        such read per row every two minutes at most, whether it worked or not.
-        True if a read was tried: decide again with what it showed."""
+        costs nothing. Mapped rows only (boards tracked as a group are read at each
+        look upstairs), and one such read per row every two minutes at most,
+        whether it worked or not. True if a read was tried: decide again with what
+        it showed."""
         g = self.game
-        if g.row_expected(machine) is None:
+        if not g.mapped(machine):
             return False
         if now - g.scanned_at.get(machine, 0.0) < fresh_s or now - self.confirmed.get(machine, 0.0) < 120:
             return False

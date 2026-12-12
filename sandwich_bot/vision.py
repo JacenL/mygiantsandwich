@@ -349,6 +349,11 @@ def machine_targets(frame: Frame, machine: str, cfg: dict, unsigned_ok: bool = F
     return out
 
 
+def is_free_sign(text: str, machine: str | None = None) -> bool:
+    """An empty machine's sign of this type (PLACE FOOD: a board)."""
+    return _is_free_sign(text, machine)
+
+
 def free_signs(frame: Frame, machine: str) -> list:
     """Readable free-machine signs of this type in view ('PLACE FOOD' upstairs),
     the biggest (nearest) first."""
@@ -601,6 +606,89 @@ def machine_signs(frame: Frame, roi, min_h: float = 0.0) -> list[MSign]:
             continue
         out.append(MSign(b.cx, b.cy, b.h, c[0], c[1], c[2], b.text))
     return sorted(out, key=lambda s: s.x)
+
+
+def _bar_band(img: np.ndarray, s: MSign, dy: float) -> tuple[int, int, int] | None:
+    """One band across a board's screen, ``dy`` text heights from the timer's
+    middle: (where the bar starts, where its dark green ends, where it ends) in px,
+    or None unless the band is plain bar from bezel to bezel -- dark green, then
+    black (live: the knife across it shows as grey blade or black handle with
+    white dots; the blade can also end a band early, as if it were the bezel)."""
+    h = s.h
+    y = int(round(s.y + dy * h))
+    x0, x1 = int(max(0, s.x - 3.5 * h)), int(min(img.shape[1], s.x + 3.5 * h))
+    if y < 1 or y + 2 > img.shape[0] or x1 - x0 < 20:
+        return None
+    hsv = cv2.cvtColor(img[y - 1:y + 2, x0:x1].mean(axis=0).astype(np.uint8)[None], cv2.COLOR_BGR2HSV)[0]
+    hue, sat, val = (hsv[:, i].astype(int) for i in range(3))
+    cls = np.full(len(hsv), "o")
+    cls[(sat < 45) & (val > 90)] = "w"                                   # bezel (or the blade)
+    cls[(hue >= 35) & (hue <= 85) & (sat > 90) & (val >= 45)] = "g"      # bar: elapsed
+    cls[val < 45] = "k"                                                  # bar: to go
+    runs: list[list] = []                                                # [class, start, length]
+    for i, c in enumerate(cls):
+        if runs and runs[-1][0] == c:
+            runs[-1][2] += 1
+        else:
+            runs.append([c, i, 1])
+    mid = int(s.x) - x0
+    i = next((j for j, r in enumerate(runs) if r[1] <= mid < r[1] + r[2]), None)
+
+    def bar(r):
+        return r[0] in "gk" or r[2] <= 2                  # specks of 1-2 px are edges
+
+    if i is None or not bar(runs[i]):
+        return None
+    a = i
+    while a > 0 and bar(runs[a - 1]):
+        a -= 1
+    b = i
+    while b + 1 < len(runs) and bar(runs[b + 1]):
+        b += 1
+    if a == 0 or b == len(runs) - 1 or runs[a - 1][0] != "w" or runs[b + 1][0] != "w":
+        return None                                       # not bezel at both ends
+    seq: list[list] = []
+    for r in runs[a:b + 1]:
+        if r[0] in "gk" and r[2] > 2:
+            if seq and seq[-1][0] == r[0]:
+                seq[-1][2] = r[1] + r[2] - seq[-1][1]
+            else:
+                seq.append(list(r))
+    kinds = "".join(r[0] for r in seq)
+    if kinds not in ("g", "k", "gk"):
+        return None                                       # something across the bar
+    start, end = runs[a][1], runs[b][1] + runs[b][2]
+    green = seq[0][1] + seq[0][2] if kinds[0] == "g" else start
+    if sum(r[2] for r in seq) < 0.85 * (end - start):
+        return None
+    return start, green, end
+
+
+def board_fill(frame: Frame, s: MSign) -> float | None:
+    """How far a cutting board has cut (0..1), from its screen's progress bar: dark
+    green fills it from the left, black after (live, 2026-12-11: elapsed / 105 min
+    to within ~2.5 %). The knife sweeping over the screen changes the timer's
+    leading digit; this tells such reads from true ones. Read in bands just above
+    and below the digits: both must be plain bar, turning black where they start
+    to (a screen seen at an angle slants: up to ~8 px between the bands, live); one
+    ending early (the blade over its black part) leaves the other. None when they
+    do not agree (the knife across them) or the screen is too small."""
+    if s.kind != "timer" or s.h < 12:
+        return None
+    up = _bar_band(frame.img, s, -0.65)
+    down = _bar_band(frame.img, s, 0.6)
+    if up is None or down is None:
+        return None
+    tol = max(3.0, 0.15 * s.h)
+    shift = down[0] - up[0]
+    if abs(down[1] - up[1] - shift) > tol:
+        return None                                       # not turning black alike
+    wide = max(up, down, key=lambda q: q[2] - q[0])
+    if wide[2] - wide[0] < 2.5 * s.h:
+        return None
+    if abs(down[2] - up[2] - shift) <= tol:
+        return ((up[1] - up[0]) / (up[2] - up[0]) + (down[1] - down[0]) / (down[2] - down[0])) / 2
+    return (wide[1] - wide[0]) / (wide[2] - wide[0])
 
 
 def toaster_body_above(frame: Frame, s: MSign) -> float:

@@ -279,7 +279,7 @@ def test_a_route_that_misses_twice_in_a_row_is_dropped_and_counted(tmp_path):
     assert gm.sched.learned["route_fails"] == {"pan2": 1}
     # a delivery the row read confirms clears a miss
     gm._routes("pan")["3"] = {"turn_pts": 350, "walk": 1.2, "fail": 1}
-    gm._last_delivery = {"m": "pan", "k": 3, "ready_at": now + 7190, "route": True, "t": now}
+    gm._unchecked = [{"m": "pan", "k": 3, "ready_at": now + 7190, "route": True, "t": now}]
     gm._check_delivery("pan", {3: _sign("timer", 7188, "1:59:48")}, now)
     assert gm._routes("pan")["3"]["fail"] == 0
 
@@ -420,6 +420,156 @@ def test_its_own_timer_at_the_route_end_means_it_is_running(tmp_path, monkeypatc
     assert "2" in gm._routes("toaster") and not gm.sched.learned.get("route_fails")
 
 
+def test_food_found_at_the_wrong_machine_puts_the_bookkeeping_right(tmp_path, monkeypatch):
+    """Deliveries that looked right are not read back at once. If one went to a
+    free neighbour, the next trip to that neighbour finds it running the food
+    meant for the other machine: that one never got it (it is free, and its route
+    missed), and the food in hand goes to another free machine."""
+    from sandwich_bot.config import FOODS
+    from sandwich_bot.game import MachineBusy
+    gm, now, by_sight = _route_end(tmp_path, monkeypatch, _sign("timer", 5385, "1:29:45"))
+    gm._routes("toaster")["1"] = {"turn_pts": -427, "walk": 1.6}
+    gm.sched.set_machine("toaster", 1, now + 5390)            # booked to toaster 2 ...
+    gm._unchecked = [{"m": "toaster", "k": 1, "ready_at": now + 5390, "route": True, "t": now - 30}]
+    with pytest.raises(MachineBusy):                           # ... but toaster 3 shows it
+        gm.deliver_to(FOODS["strudel"], 2)
+    assert by_sight == [] and gm._unchecked == []
+    assert gm.sched.slots["toaster"][2] == now + 5390
+    assert gm.sched.slots["toaster"][1] <= time.time()        # free: it never got that food
+    assert gm._routes("toaster")["1"]["fail"] == 1             # its route missed (once: kept)
+    assert "2" in gm._routes("toaster") and not gm._routes("toaster")["2"].get("fail")
+    assert "toaster" in gm.rescan
+
+
+def test_a_row_read_checks_every_delivery_not_checked_yet(tmp_path):
+    gm = _game(tmp_path)
+    now = time.time()
+    gm._routes("toaster")["0"] = {"turn_pts": -664, "walk": 0.944, "fail": 1}
+    gm._routes("toaster")["1"] = {"turn_pts": -427, "walk": 1.6}
+    gm._unchecked = [{"m": "toaster", "k": 0, "ready_at": now + 5300, "route": True, "t": now - 90},
+                     {"m": "pan", "k": 4, "ready_at": now + 7000, "route": True, "t": now - 60},
+                     {"m": "toaster", "k": 1, "ready_at": now + 5390, "route": True, "t": now}]
+    got = {0: _sign("timer", 5298, "1:28:18"), 1: _sign("free", text="INSERT FOOD"),
+           2: _sign("timer", 5388, "1:29:48")}
+    gm._check_delivery("toaster", got, now)
+    assert gm._routes("toaster")["0"]["fail"] == 0              # went where it was meant to
+    assert gm._routes("toaster")["1"]["fail"] == 1              # went into toaster 3
+    assert [d["m"] for d in gm._unchecked] == ["pan"]          # the pans wait for their own read
+
+
+def _clean_delivery(tmp_path, monkeypatch, sign_x=0.5, fail=0):
+    """A strudel held; the route to toaster 3 ends at an Insert prompt by a glow."""
+    from sandwich_bot.config import FOODS
+    gm = _game(tmp_path)
+    now = time.time()
+    gm._routes("toaster")["2"] = {"turn_pts": -226, "walk": 1.955, "fail": fail}
+    fr = Frame(np.zeros((982, 1512, 3), np.uint8), ts=now)
+    insert = V.Prompt(action="Insert", raw="Insert", obj="Toaster Strudel", x=750, y=500, score=0.9)
+    gm.go_to_machine = lambda m, k: (fr, insert)
+    monkeypatch.setattr(V, "glow_at", lambda f, cfg, x, y: True)
+    gm.press_e = lambda expected, **kw: expected == "Insert"
+    gm._hands_empty = lambda: fr
+    sign = types.SimpleNamespace(cx=sign_x * fr.W, cy=300.0, h=30.0)
+    gm._find_sign = lambda f, text: sign
+    gm.activate = lambda food, fr=None, sign=None, wait=2.4: now + 5400
+    return gm, gm.deliver_to(FOODS["strudel"], 2), now
+
+
+def test_a_hidden_click_sign_is_looked_for_by_tracked_drags(tmp_path):
+    """Live, toaster 5's CLICK LEVER sign was out of view at its route's end every
+    time, further than 900 drag points either side; the arrow-key sweep found it
+    turning right for 9-11 steps (14-18 s) and lost the tracked yaw. Tracked drags
+    round the whole circle find it (Home undoes them exactly)."""
+    from sandwich_bot.config import FOODS
+    gm = _game(tmp_path)
+    gm.sleep = lambda s: None
+    gm._yaw_drag = 91
+    fr = Frame(np.zeros((982, 1512, 3), np.uint8))
+    gm.snap = lambda: fr
+    drags = []
+
+    def yaw_drag(pts, fr_=None):
+        drags.append(pts)
+        gm._yaw_drag += pts
+    gm.yaw_drag = yaw_drag
+    sign = types.SimpleNamespace(cx=0.52 * 1512, cy=300.0, h=30.0)
+    gm._find_sign = lambda f, text: sign if gm._yaw_drag == 91 + 1200 else None
+    gm.face_sign = lambda *a, **k: (_ for _ in ()).throw(AssertionError("no arrow-key sweep"))
+    assert gm._look_round_for_sign(FOODS["strudel"]) == (fr, sign)
+    assert drags == [600, 600] and gm._yaw_drag == 91 + 1200
+    gm._yaw_drag, drags[:] = 91, []
+    seen = []
+    gm._find_sign = lambda f, text: seen.append(gm._yaw_drag - 91)   # nowhere: turned back
+    assert gm._look_round_for_sign(FOODS["strudel"]) is None and gm._yaw_drag == 91
+    assert tuple(seen) == L.SIGN_LOOK_PTS
+    # every way round is within ~600 points (under half the view) of a look
+    full = 4600
+    looks = (0,) + L.SIGN_LOOK_PTS
+    assert all(min(abs((a - p + full / 2) % full - full / 2) for p in looks) <= 600
+               for a in range(0, full, 50))
+
+
+def test_a_route_remembers_where_its_click_sign_was(tmp_path, monkeypatch):
+    """The turn that found the sign is kept with the route, and the next delivery
+    along it turns there straight after the insert."""
+    from sandwich_bot.config import FOODS
+    gm = _game(tmp_path)
+    now = time.time()
+    gm._routes("toaster")["4"] = {"turn_pts": 91, "walk": 2.601}
+    fr = Frame(np.zeros((982, 1512, 3), np.uint8), ts=now)
+    insert = V.Prompt(action="Insert", raw="Insert", obj="Toaster Strudel", x=750, y=500, score=0.9)
+
+    def go(m, k):
+        gm._yaw_drag = 91
+        return fr, insert
+    gm.go_to_machine = go
+    monkeypatch.setattr(V, "glow_at", lambda f, cfg, x, y: True)
+    gm.press_e = lambda expected, **kw: expected == "Insert"
+    gm._hands_empty = lambda: fr
+    gm.sleep = lambda s: None
+    gm.snap = lambda: fr
+    drags = []
+
+    def yaw_drag(pts, fr_=None):
+        drags.append(pts)
+        gm._yaw_drag += pts
+    gm.yaw_drag = yaw_drag
+    sign = types.SimpleNamespace(cx=0.5 * 1512, cy=300.0, h=30.0)
+    gm._find_sign = lambda f, text: sign if gm._yaw_drag == 91 + 1200 else None
+    gm._wait_sign = lambda food, f, timeout=1.5: (f, gm._find_sign(f, food.start_sign))
+
+    def activate(food, fr=None, sign=None, wait=2.4):
+        if sign is None:
+            gm._look_round_for_sign(food)
+        return now + 5400
+    gm.activate = activate
+    gm.deliver_to(FOODS["strudel"], 4)
+    assert drags == [600, 600] and gm._routes("toaster")["4"]["face"] == 1200
+    drags.clear()
+    gm.deliver_to(FOODS["strudel"], 4)
+    assert drags == [1200]                                   # straight there, no looking round
+    gm._find_sign = lambda f, text: sign                     # in view at the walk's end after all
+    gm.deliver_to(FOODS["strudel"], 4)
+    assert "face" not in gm._routes("toaster")["4"]
+
+
+def test_a_clean_route_delivery_is_not_read_back_at_once(tmp_path, monkeypatch):
+    """Live, each delivery walked back to the row's hub to read it (6-13 s). A
+    delivery that looked right is checked by the row's next read instead."""
+    gm, ready_at, now = _clean_delivery(tmp_path, monkeypatch)
+    assert ready_at == now + 5400 and gm.sched.slots["toaster"][2] == now + 5400
+    assert "toaster" not in gm.rescan
+    assert [(d["k"], d["route"]) for d in gm._unchecked] == [(2, True)]
+
+
+@pytest.mark.parametrize("sign_x, fail", [(0.9, 0), (0.5, 1)])
+def test_a_doubtful_route_delivery_is_read_back_at_once(tmp_path, monkeypatch, sign_x, fail):
+    """The loaded machine off to the side, or a route that missed last time: the
+    row is read as soon as the hands are empty."""
+    gm, ready_at, now = _clean_delivery(tmp_path, monkeypatch, sign_x=sign_x, fail=fail)
+    assert "toaster" in gm.rescan
+
+
 def test_running_but_an_empty_one_glows_nearby(tmp_path, monkeypatch):
     """k runs after all, but an empty toaster glows in view: it gets the food (by
     sight), k keeps its timer and its route, and the food is booked elsewhere."""
@@ -438,14 +588,14 @@ def test_a_delivery_that_went_to_a_neighbour_drops_the_route(tmp_path):
     gm = _game(tmp_path)
     now = time.time()
     gm._routes("toaster")["2"] = {"turn_pts": -226, "walk": 1.955, "fail": 1}    # missed before
-    gm._last_delivery = {"m": "toaster", "k": 2, "ready_at": now + 5390, "route": True, "t": now}
+    gm._unchecked = [{"m": "toaster", "k": 2, "ready_at": now + 5390, "route": True, "t": now}]
     got = {2: _sign("free", text="INSERT FOOD"), 3: _sign("timer", 5385, "1:29:45")}
     gm._check_delivery("toaster", got, now)
     assert "2" not in gm._routes("toaster") and gm.sched.learned["route_fails"] == {"toaster2": 1}
-    assert gm._last_delivery is None
+    assert gm._unchecked == []
     # where it was meant to go: nothing to do
     gm._routes("toaster")["1"] = {"turn_pts": -427, "walk": 1.6}
-    gm._last_delivery = {"m": "toaster", "k": 1, "ready_at": now + 5390, "route": True, "t": now}
+    gm._unchecked = [{"m": "toaster", "k": 1, "ready_at": now + 5390, "route": True, "t": now}]
     gm._check_delivery("toaster", {1: _sign("timer", 5388, "1:29:48")}, now)
     assert "1" in gm._routes("toaster") and gm.sched.learned["route_fails"] == {"toaster2": 1}
 
@@ -457,11 +607,11 @@ def test_a_delivery_read_back_with_a_digit_lost_is_confirmed(tmp_path):
     gm = _game(tmp_path)
     now = time.time()
     gm._routes("toaster")["0"] = {"turn_pts": -664, "walk": 0.944, "fail": 1}
-    gm._last_delivery = {"m": "toaster", "k": 0, "ready_at": now + 5387, "route": True, "t": now}
+    gm._unchecked = [{"m": "toaster", "k": 0, "ready_at": now + 5387, "route": True, "t": now}]
     gm._check_delivery("toaster", {0: _sign("timer", 1787, "29:47"), 1: _sign("free", text="INSERT FOOD")}, now)
     assert gm._routes("toaster")["0"]["fail"] == 0 and not gm.sched.learned.get("route_fails")
     # but if a neighbour shows the new timer itself, it went there
-    gm._last_delivery = {"m": "toaster", "k": 0, "ready_at": now + 5387, "route": True, "t": now}
+    gm._unchecked = [{"m": "toaster", "k": 0, "ready_at": now + 5387, "route": True, "t": now}]
     gm._check_delivery("toaster", {0: _sign("timer", 1787, "29:47"), 1: _sign("timer", 5385, "1:29:45")}, now)
     assert gm._routes("toaster")["0"]["fail"] == 1
 
@@ -480,7 +630,7 @@ def test_a_neighbour_seen_taking_the_food_is_one_miss_not_two(tmp_path, monkeypa
     gm.snap = lambda: fr
     gm.sleep = lambda s: None
     gm._find_sign = lambda f, text: types.SimpleNamespace(cx=0.85 * 1512)
-    gm.activate = lambda food: now + 5400
+    gm.activate = lambda food, fr=None, sign=None, wait=2.4: now + 5400
     gm.deliver_to(FOODS["strudel"], 2)
     assert gm._routes("toaster")["2"]["fail"] == 1
     gm._check_delivery("toaster", {2: _sign("free", text="INSERT FOOD"), 3: _sign("timer", 5398, "1:29:58")}, now)
@@ -542,6 +692,25 @@ def test_a_prompt_belongs_to_the_first_screen_right_of_it():
     assert prompt_owner(fr, _prompt_at(0.40, 0.37), [_at(0.75, 0.44)]) == (None, False)
     # two screens about as near: not to be told
     assert prompt_owner(fr, _prompt_at(0.40, 0.37), [_at(0.45, 0.5), _at(0.49, 0.5)]) == (None, True)
+
+
+def test_a_board_prompt_belongs_to_the_nearest_screen_up_from_it():
+    """Live (2026-12-11), walking up to boards 4 and 5 from the upstairs hub: the
+    prompt sinks from 0.62 to 0.90 of the height while the board's screen stays up
+    at ~0.38, 0.10-0.23 of the width to the left of the E key -- where a toaster or
+    pan prompt's screen never is. Both learning walks took them for others'."""
+    from sandwich_bot.game import prompt_owner
+    fr = Frame(np.zeros((982, 1512, 3), np.uint8))
+    b4 = _at(0.495, 0.369, text="1:08:19")
+    assert prompt_owner(fr, _prompt_at(0.599, 0.624), [b4]) == (None, False)          # not as a pan's
+    assert prompt_owner(fr, _prompt_at(0.599, 0.624), [b4], "board") == (b4, False)
+    b5 = _at(0.496, 0.395, text="1:28:41")
+    assert prompt_owner(fr, _prompt_at(0.727, 0.895), [b5], "board") == (b5, False)   # 0.23 left, 0.5 up
+    # boards 1-2: their screens to the right; the next board's is far off to the side
+    b2, b3 = _at(0.58, 0.40, text="1:14:00"), _at(0.95, 0.35, text="1:09:00")
+    assert prompt_owner(fr, _prompt_at(0.50, 0.60), [b2, b3], "board") == (b2, False)
+    assert prompt_owner(fr, _prompt_at(0.50, 0.60), [_at(0.44, 0.4), _at(0.57, 0.4)], "board") == (None, True)
+    assert prompt_owner(fr, _prompt_at(0.50, 0.60), [_at(0.50, 0.75)], "board") == (None, False)   # below it
 
 
 def test_whose_prompt_shows_on_a_learning_walk(tmp_path, monkeypatch):
@@ -769,12 +938,12 @@ def test_facing_stops_at_a_screen_showing_a_neighbours_timer(tmp_path, monkeypat
     gm = _game(tmp_path)
     now = time.time()
     fr = Frame(np.zeros((982, 1512, 3), np.uint8), ts=now)
-    gm.row_view = lambda m: fr
+    gm.row_view = lambda m, view=0: fr
     gm.snap = lambda: fr
     gm.sleep = lambda s: None
     gm.yaw_drag = lambda pts, f=None: None
     gm.sched.learned["turn_pts_per_x"] = 2000.0
-    gm.read_row = lambda m, f: {0: _at(0.30, 0.5, seconds=4000), 1: _at(0.45, 0.5, seconds=3000)}
+    gm.read_row = lambda m, f, exp=None: {0: _at(0.30, 0.5, seconds=4000), 1: _at(0.45, 0.5, seconds=3000)}
     monkeypatch.setattr(V, "machine_signs", lambda f, roi, min_h=0: [_at(0.5, 0.5, seconds=3000)])
     assert gm._face_row_machine("pan", 0, running=True) is None          # pan 2's 50:00
     monkeypatch.setattr(V, "machine_signs", lambda f, roi, min_h=0: [_at(0.5, 0.5, seconds=3999)])
@@ -790,8 +959,8 @@ def test_facing_a_machine_from_the_hub_keeps_that_read_of_the_row(tmp_path):
     gm = _game(tmp_path)
     now = time.time()
     fr = Frame(np.zeros((982, 1512, 3), np.uint8), ts=now)
-    gm.row_view = lambda m: fr
-    gm.read_row = lambda m, f: {0: _sign("free", text="INSERT FOOD"), 2: _sign("timer", 3000, "50:00")}
+    gm.row_view = lambda m, view=0: fr
+    gm.read_row = lambda m, f, exp=None: {0: _sign("free", text="INSERT FOOD"), 2: _sign("timer", 3000, "50:00")}
     gm.sched.set_machine("toaster", 0, now + 2000)           # thought running: reads free
     gm.scanned_at["toaster"] = 0.0
     assert gm._face_row_machine("toaster", 0, running=True) is None
@@ -850,3 +1019,219 @@ def test_upstairs_a_free_sign_leads_when_no_glow_shows(tmp_path, monkeypatch):
     with pytest.raises(NoFreeMachine):
         gm._deliver_by_sight(FOODS["strudel"])
     assert aims and all(a is None for a in aims)
+
+
+def test_routes_stored_before_precise_holds_keep_their_walks(tmp_path):
+    """Before ``precise_sleep`` every key hold ran ~0.05 s long: stored walks are
+    lengthened once, so the character still ends where it did."""
+    import json
+    from sandwich_bot import config
+    from sandwich_bot.game import Game, ROUTES_VERSION
+    from sandwich_bot.inputs import Controller, Inputs
+    p = tmp_path / "s.json"
+    p.write_text(json.dumps({"learned": {"routes_version": ROUTES_VERSION,
+                                         "routes": {"toaster": {"0": {"turn_pts": -664, "walk": 0.944}}}}}))
+    cfg = config.load()
+    sched = Scheduler(str(p))
+    for _ in range(2):                         # (only once)
+        gm = Game(cfg, Inputs(Controller(), (1512.0, 982.0), cfg["screen"]["no_click"], dry=True),
+                  Controller(), sched, {})
+        assert gm._routes("toaster")["0"]["walk"] == pytest.approx(0.994)
+
+
+# ------------------------------------------------------------ boards (positional)
+def _bsign(x, kind="timer", seconds=None, text=""):
+    return V.MSign(x=x * 1512, y=320.0, h=30.0, kind=kind, seconds=seconds, food=None, text=text)
+
+
+def test_board_looks_settle_despite_the_knife():
+    """The knife sweeps over a board's screen as it cuts and hides or changes the
+    leading digit for seconds at a time (live: '3:18' eleven times in 4 s, the true
+    '8:18' four times; '0:40' for 10:40). Looks that agree must span 0.8 s; looks
+    that differ settle on the one that ends when the board is expected to free,
+    else the one nearest its progress bar. With the bar read, one look that ends
+    when expected is enough."""
+    from sandwich_bot.game import _settle
+    t = 1000.0
+    knife = [(_bsign(0.2, seconds=198, text="3:18"), t), (_bsign(0.2, seconds=198, text="3:18"), t + 0.3)]
+    assert _settle(knife, t + 0.3, 3, 0.8) is None                  # too few, too close together
+    both = knife + [(_bsign(0.2, seconds=497, text="8:17"), t + 1.0)]
+    assert _settle(both, t + 1.0, 3, 0.8) is None                   # no telling which, alone
+    assert _settle(both, t + 1.0, 3, 0.8, priors=[t + 1.0 + 499]).seconds == 497   # expected then
+    many = [(_bsign(0.2, seconds=s_, text=x), t + i * 0.4) for i, (s_, x) in
+            enumerate([(98, "1:38"), (156, "2:36"), (218, "3:38"), (577, "9:37")])]
+    assert _settle(many, t + 1.2, 3, 0.8, priors=[t + 157]).text == "2:36"   # live, at 2:38
+    steady = [(_bsign(0.5, seconds=5312 - i, text="1:28:32"), t + i) for i in range(3)]
+    assert abs(_settle(steady, t + 2, 3, 0.8).seconds - 5310) <= 1
+    assert _settle(both, t + 1.0, 3, 0.8, bar_left=480).seconds == 497   # nearest the bar
+    assert _settle([(_bsign(0.5, "free", text="PLACE FOOD"), t)] * 3, t, 3, 0.8).kind == "free"
+    # the bar left one look of six (live, just started: '14:51' / '1:44:52' / '4:50' / '4:52')
+    one = [(_bsign(0.2, seconds=6292, text="1:44:52"), t)]
+    assert _settle(one, t, 2, 0.0, priors=[t + 6295], bar_left=6300).seconds == 6292
+    assert _settle(one, t, 2, 0.0, bar_left=6300) is None             # not when nothing is expected then
+    assert _settle(one, t, 2, 0.0, priors=[t + 6295]) is None         # nor without the bar
+    assert _settle(one, t, 2, 0.0, priors=[t + 6400], bar_left=6300) is None   # nor ending elsewhere
+
+
+@pytest.mark.parametrize("name,want", [
+    ("board_bar_view0", {"1:02:09": 0.408}),                       # its upper band cut by the blade
+    ("board_bar_left", {"1:07:10": 0.360}),
+    ("board_bar_right", {"1:03:53": 0.392, "1:24:35": 0.194}),
+    ("board_bar_knife", {"3:35": 0.966, "21:58": None}),          # the knife across 21:58's bar
+    ("board_knife_743", {"7:43": None}),                           # the knife's read of 0:43
+])
+def test_a_board_screen_is_a_progress_bar(frame, name, want):
+    """A board's screen fills with dark green from the left as it cuts: elapsed /
+    105 min, to within ~2.5 % in live frames (2026-12-11) -- unless the knife lies
+    across it, when it is not measured at all."""
+    fr = frame(name)
+    signs = {s.text: s for s in V.machine_signs(fr, L.ROW_ROI, min_h=0.0)}
+    for text, fill in want.items():
+        got = V.board_fill(fr, signs[text])
+        assert got is None if fill is None else (got is not None and abs(got - fill) < 0.03), (text, got)
+
+
+def test_the_bar_rules_out_the_knifes_reads(tmp_path, monkeypatch):
+    """Live, the knife over board 1's screen read '3:18' eleven times in 4 s and the
+    true '8:18' four times. Its progress bar (92 % full: 8 min left) rules the
+    knife's reads out, and two looks at the true timer settle it."""
+    gm = _game(tmp_path)
+    gm.sleep = lambda s: None
+    now = time.time()
+    img = np.zeros((982, 1512, 3), np.uint8)
+    clock = [now]
+
+    def look(fr_=None):
+        clock[0] += 0.4
+        return Frame(img, ts=clock[0])
+    gm.row_view = lambda m, view=0: Frame(img, ts=clock[0])
+    gm.guard = look
+    knife = iter([True, True, False, True, False, False])
+
+    def read_row(m, fr, exp=None):
+        left = 498 - (fr.ts - now)
+        if next(knife):
+            left -= 300                                          # '3:1x' for '8:1x'
+        return {0: _bsign(0.209, seconds=int(left), text=f"{int(left) // 60}:{int(left) % 60:02d}")}
+    gm.read_row = read_row
+    monkeypatch.setattr(V, "board_fill", lambda fr, sg: 1 - 498 / 6300)
+    got, fr = gm._read_view("board", 1)
+    assert abs(got[0].seconds - (498 - (fr.ts - now))) < 2       # the true timer
+    assert fr.ts - now == pytest.approx(2.0)                     # settled at the 5th look
+
+
+def test_one_look_past_the_knife_settles_a_board_started_here(tmp_path, monkeypatch):
+    """Live (2026-12-12), just after board 1 was started, six looks read '14:51',
+    '1:44:52', '4:50' and '4:52' and it stayed unsettled. Its bar (0 % full) rules
+    out all but the one '1:44:52', which ends when the board started here frees."""
+    gm = _game(tmp_path)
+    gm.sleep = lambda s: None
+    now = time.time()
+    gm.sched.set_machine("board", 0, now + 6292)
+    gm.sched.own["board"] = [now + 6292]
+    img = np.zeros((982, 1512, 3), np.uint8)
+    clock = [now]
+
+    def look(fr_=None):
+        clock[0] += 0.4
+        return Frame(img, ts=clock[0])
+    gm.row_view = lambda m, view=0: Frame(img, ts=clock[0])
+    gm.guard = look
+    knife = iter(["14:51", None, "4:50", "4:52", "14:51", "4:50"])
+
+    def read_row(m, fr, exp=None):
+        text = next(knife, "4:52")
+        if text is None:                                         # the true timer
+            left = int(6292 - (fr.ts - now))
+            text = f"{left // 3600}:{left % 3600 // 60:02d}:{left % 60:02d}"
+        else:
+            mm, ss = text.split(":")
+            left = int(mm) * 60 + int(ss)
+        return {0: _bsign(0.209, seconds=left, text=text)}
+    gm.read_row = read_row
+    monkeypatch.setattr(V, "board_fill", lambda fr, sg: 0.001)
+    got, fr = gm._read_view("board", 1)
+    assert abs(got[0].seconds - (6292 - (fr.ts - now))) < 2      # settled on the true timer
+    gm.sched.own["board"] = []
+    gm.sched.slots["board"][0] = None
+    knife = iter(["14:51", None, "4:50", "4:52", "14:51", "4:50"])
+    got, fr = gm._read_view("board", 1)
+    assert 0 not in got                                          # nothing expected: one look is not enough
+
+
+def test_a_known_board_timer_is_kept_against_the_knife(tmp_path):
+    """A board's timer the bot knows (it started the board) is kept when a read
+    differs only before the seconds -- the knife over the screen -- but a screen
+    saying PLACE FOOD is always taken."""
+    gm = _game(tmp_path)
+    now = time.time()
+    gm.sched.set_machine("board", 0, now + 518)                     # 8:38 left, from a read
+    gm.sched.set_machine("board", 1, now + 498)                     # 8:18 left, started here
+    gm.sched.own["board"] = [now + 498]
+    gm.apply_row("board", {0: _bsign(0.2, seconds=218, text="3:38"),
+                           1: _bsign(0.5, seconds=198, text="3:18")}, now)
+    assert abs(gm.sched.slots["board"][1] - (now + 498)) < 1        # kept
+    assert abs(gm.sched.slots["board"][0] - (now + 218)) < 1        # a read can be put right
+    gm.apply_row("board", {0: _bsign(0.2, "free", text="PLACE FOOD")}, now)
+    assert gm.sched.slots["board"][0] < now
+
+
+def test_boards_are_read_in_three_views_from_where_the_floor_button_lands(tmp_path):
+    """Up the floor button (the same spot every time), then the view ahead, the
+    one to the left and the one to the right; each board's slot is its own."""
+    gm = _game(tmp_path)
+    ups, turns = [], []
+    gm.to_hub = lambda m: ups.append(m) or True
+    gm.sleep = lambda s: None
+    now = time.time()
+    img = np.zeros((982, 1512, 3), np.uint8)
+    clock = [now - 0.4]
+
+    def look(fr_=None):                      # each look 0.4 s after the last
+        clock[0] += 0.4
+        return Frame(img, ts=clock[0])
+    gm.guard = look
+    seen = {0: [_bsign(0.498, seconds=600, text="10:00")],
+            -700: [_bsign(0.21, seconds=1700, text="28:20"), _bsign(0.54, "free", text="PLACE FOOD")],
+            700: [_bsign(0.46, seconds=200, text="3:20"), _bsign(0.79, seconds=5000, text="1:23:20")]}
+    gm.yaw_drag = lambda pts, fr_=None: pts and (turns.append(pts), setattr(gm, "_yaw_drag", gm._yaw_drag + pts))
+    import sandwich_bot.game as game_mod
+    orig = game_mod.V.machine_signs
+    game_mod.V.machine_signs = lambda f, roi, min_h=0.0: list(seen[gm._yaw_drag])
+    try:
+        got = gm.scan_row("board")
+    finally:
+        game_mod.V.machine_signs = orig
+    assert ups == ["board"] and turns == [-700, 1400]
+    assert sorted(got) == [0, 1, 2, 3, 4] and got[1].kind == "free"
+    s = gm.sched.slots["board"]
+    assert abs(s[2] - (now + 600)) < 4 and abs(s[0] - (now + 1700)) < 6 and abs(s[4] - (now + 5000)) < 8
+    assert s[1] < now and "board" in gm.scanned_at
+
+
+def test_board_slots_from_the_group_days_start_unknown(tmp_path):
+    """Before boards were told apart their slots held the group's timers in no
+    order: once, they are forgotten (read again from the arrival spot)."""
+    import json
+    from sandwich_bot import config
+    from sandwich_bot.game import Game
+    from sandwich_bot.inputs import Controller, Inputs
+    p = tmp_path / "s.json"
+    p.write_text(json.dumps({"slots": {"board": [time.time() + 600, None, time.time() + 60, None, None]}}))
+    cfg = config.load()
+    sched = Scheduler(str(p))
+    Game(cfg, Inputs(Controller(), (1512.0, 982.0), cfg["screen"]["no_click"], dry=True), Controller(), sched, {})
+    assert sched.slots["board"] == [None] * 5
+    sched.set_machine("board", 2, time.time() + 900)
+    Game(cfg, Inputs(Controller(), (1512.0, 982.0), cfg["screen"]["no_click"], dry=True), Controller(), sched, {})
+    assert sched.slots["board"][2] is not None              # only once
+
+
+def test_the_boards_hub_is_where_the_floor_button_lands(tmp_path):
+    gm = _game(tmp_path)
+    went = []
+    gm.go_up = lambda: went.append("up")
+    gm.inp.hold = lambda keys, s: went.append(keys)
+    assert gm.to_hub("board") and went == ["up"]
+    went.clear()
+    assert gm.to_hub("toaster") and went == [["a"], ["w"]]

@@ -529,7 +529,8 @@ class Controller:
         learned = st.get("learned") or {}
         routes = learned.get("routes") or {}
         new = {"slots": st.get("slots", {}), "stats": st.get("stats", {}), "holding": learned.get("holding"),
-               "routes": {m: sorted(int(k) for k in (routes.get(m) or {})) for m in ("toaster", "pan")},
+               "routes": {m: sorted(int(k) for k in (routes.get(m) or {})) for m in ("toaster", "pan", "board")},
+               "boards_positional": learned.get("boards_positional") == 1,
                "saved_at": st.get("saved_at")}
         changed = new != self.state_file
         self.state_file = new

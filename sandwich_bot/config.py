@@ -55,6 +55,10 @@ FOOD_BY_MACHINE = {f.machine: f for f in FOODS.values()}
 
 DEFAULTS: dict = {
     "machines_per_type": 5,
+    # boards told apart from the spot the floor button lands on, with routes like
+    # the toaster and pan rows (false: the older turn round upstairs, the boards
+    # tracked as a group)
+    "board_routes": True,
     # the bot stops itself above this memory footprint (the app starts a fresh one)
     "memory_limit_mb": 1500,
     # ---------------------------------------------------------------- screen
