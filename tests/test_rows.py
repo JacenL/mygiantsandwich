@@ -476,10 +476,9 @@ def _clean_delivery(tmp_path, monkeypatch, sign_x=0.5, fail=0):
 
 
 def test_a_hidden_click_sign_is_looked_for_by_tracked_drags(tmp_path):
-    """Live, toaster 5's CLICK LEVER sign was out of view at its route's end every
-    time, further than 900 drag points either side; the arrow-key sweep found it
-    turning right for 9-11 steps (14-18 s) and lost the tracked yaw. Tracked drags
-    round the whole circle find it (Home undoes them exactly)."""
+    """A CLICK sign out of view, with no part pulsing in view either, is looked for
+    by tracked drags round the whole circle (Home undoes them exactly; the arrow-key
+    sweep loses the tracked yaw), and the camera turns back when it is nowhere."""
     from sandwich_bot.config import FOODS
     gm = _game(tmp_path)
     gm.sleep = lambda s: None
@@ -507,6 +506,93 @@ def test_a_hidden_click_sign_is_looked_for_by_tracked_drags(tmp_path):
     looks = (0,) + L.SIGN_LOOK_PTS
     assert all(min(abs((a - p + full / 2) % full - full / 2) for p in looks) <= 600
                for a in range(0, full, 50))
+
+
+def test_a_part_pulsing_in_view_is_clicked_before_any_turn(tmp_path, monkeypatch):
+    """Live (2026-12-12), toaster 5's CLICK sign was hidden at 2 of 6 route ends (the
+    character stood in front of it): 26 arrow-key turns never read it, yet its lever
+    pulsed in view. With no sign in view, a part already pulsing is clicked without
+    turning; only with none does the camera look round."""
+    from sandwich_bot.config import FOODS
+    gm = _game(tmp_path)
+    gm.sleep = lambda s: None
+    gm._yaw_drag = 91
+    fr = Frame(np.zeros((982, 1512, 3), np.uint8))
+    fr._full = []                                      # no text in view
+    gm.snap = lambda: fr
+    gm.inp.move = lambda *a, **k: None
+    gm._find_sign = lambda f, text: None
+    gm._read_started_timer = lambda f, near, food, fresh_s=20: None
+    turns = []
+    gm._look_round_for_sign = lambda food: turns.append("drags")
+    gm.face_sign = lambda food, sweep=False: (turns.append("arrows"), (fr, None))[1]
+    lever = V.Blob(area=900, cx=740, cy=300, x0=700, y0=285, x1=780, y1=315)
+    monkeypatch.setattr(V, "pulsing_parts", lambda frames, cfg: [lever])
+    clicks = []
+    gm.click_world = lambda f, x, y: clicks.append((x, y)) or True
+    t0 = time.time()
+    gm._confirm_started = lambda food, sign, t_click, part=None, **kw: t0 + 5400 if part is lever else None
+    assert gm.activate(FOODS["strudel"], fr, None, wait=0.0) == t0 + 5400
+    assert clicks == [(740, 300)] and turns == [] and gm._yaw_drag == 91
+    # nothing pulsing in view: the camera looks round (drags first) as before
+    monkeypatch.setattr(V, "pulsing_parts", lambda frames, cfg: [])
+    gm._hover_search = lambda food, sign: t0 + 1
+    gm.inp.hold = lambda *a, **k: None
+    assert gm.activate(FOODS["strudel"], fr, None, wait=0.0) == t0 + 1
+    assert turns[:2] == ["drags", "arrows"] and clicks == [(740, 300)]
+    # a pan's solid green (unpulsing) part is not taken before turning
+    monkeypatch.setattr(V, "green_parts", lambda f, cfg: [lever])
+    assert gm._start_part(FOODS["raspberry"], None, pulsing_only=True) is None
+    assert gm._start_part(FOODS["raspberry"], None) == (lever, "green")
+
+
+def test_a_sign_hidden_behind_the_character_is_not_waited_for(tmp_path):
+    """Pieces of the CLICK sign either side of the middle mean the character stands
+    in front of it (live, toaster 5's INSERT FOOD read 'INS!' and '10D'): no waiting
+    on for it. A sign still changing (INSERT FOOD), a whole sign, or pieces at the
+    edge of the view are not that."""
+    from sandwich_bot.config import FOODS
+    from sandwich_bot.ocr import TextBox
+    W, H = 1512, 982
+
+    def fr_with(*boxes):
+        f = Frame(np.zeros((H, W, 3), np.uint8))
+        f._full = [TextBox(t, 1.0, (cx - 0.04) * W, (cy - 0.03) * H, (cx + 0.04) * W, (cy + 0.03) * H)
+                   for t, cx, cy in boxes]
+        return f
+    gm = _game(tmp_path)
+    strudel = FOODS["strudel"]
+    assert gm._sign_hidden(fr_with(("CLIC", 0.44, 0.53), ("EVER", 0.56, 0.52)), strudel)
+    assert gm._sign_hidden(fr_with(("LEVER", 0.55, 0.52)), strudel)
+    assert gm._sign_hidden(fr_with(("KNIF", 0.45, 0.6)), FOODS["kiwi"])
+    assert not gm._sign_hidden(fr_with(("INS!", 0.43, 0.56), ("10D", 0.56, 0.53)), strudel)
+    assert not gm._sign_hidden(fr_with(("CLICK LEVER", 0.5, 0.5)), strudel)       # whole: _find_sign's
+    assert not gm._sign_hidden(fr_with(("EVER", 0.95, 0.5), ("CLIC", 0.5, 0.1)), strudel)
+    assert not gm._sign_hidden(fr_with(("1:29:51", 0.5, 0.5), ("LEVER", 0.5, 0.5)), FOODS["raspberry"])
+    # _wait_sign returns at the first look instead of waiting out its timeout
+    slept = []
+    gm.sleep = slept.append
+    hidden = fr_with(("CLIC", 0.44, 0.53), ("EVER", 0.56, 0.52))
+    gm._find_sign = lambda f, text: None
+    assert gm._wait_sign(strudel, hidden, timeout=1.5) == (hidden, None) and slept == []
+
+
+def test_a_click_with_no_sign_is_confirmed_by_the_part_stopping(tmp_path, monkeypatch):
+    """With the sign (and so its timer) hidden, the clicked part that stops pulsing
+    confirms the start at once (live: 7.0 s spent reading for a timer first); one
+    that still pulses goes on to the timer reads and is not taken as started."""
+    from sandwich_bot.config import FOODS
+    gm = _game(tmp_path)
+    gm.sleep = lambda s: None
+    fr = Frame(np.zeros((982, 1512, 3), np.uint8))
+    gm.snap = lambda: fr
+    reads = []
+    gm._read_started_timer = lambda f, near, food, fresh_s=20: reads.append(1)
+    lever = V.Blob(area=900, cx=740, cy=300, x0=700, y0=285, x1=780, y1=315)
+    monkeypatch.setattr(V, "pulsing_parts", lambda frames, cfg: [])
+    assert gm._confirm_started(FOODS["strudel"], None, 1000.0, lever) == 1000.0 + 90 * 60 and reads == []
+    monkeypatch.setattr(V, "pulsing_parts", lambda frames, cfg: [lever])
+    assert gm._confirm_started(FOODS["strudel"], None, 1000.0, lever) is None and len(reads) == 5
 
 
 def test_a_route_remembers_where_its_click_sign_was(tmp_path, monkeypatch):

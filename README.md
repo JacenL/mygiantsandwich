@@ -47,17 +47,20 @@ It only looks at the screen (screenshots kept in memory, Apple's built-in text r
   - square the yaw on the plate to under a degree with small drags.
 
   Every screen position the bot uses is measured in this view (`sandwich_bot/layout.py`). If Roblox is in a window, the bot switches it to full screen.
-- **Each machine tracked:** toasters and pans are numbered 1–5 along their row.
-  - The bot reads a whole row in one look from a fixed spot beside the sandwich (left for toasters, right for pans) and keeps each machine's timer.
-  - It looks again after each delivery to the row (to be sure the right machine took the food), before fetching food for the machine it expects to free first, before throwing food away for another row, when something is uncertain, and every 20 minutes while idle.
+- **Each machine tracked:** every machine is numbered 1–5 from left to right: toasters and pans along their row, boards as seen from where the upstairs button lands.
+  - The bot reads a whole row in one look from a fixed spot beside the sandwich (left for toasters, right for pans), and the boards in three looks upstairs. It keeps each machine's timer.
+  - A board's knife sweeps over its screen and changes the digits it shows, so the bot looks several times and checks each reading against the screen's progress bar.
+  - It checks each delivery the next time it reads that row (at once only when the route has missed before). It also looks again before fetching food for the machine it expects to free first, before throwing food away for another row, when something is uncertain, and every 20 minutes while idle.
   - A machine that was loaded but never started ("CLICK …") is started first.
 - **Routes:** each machine's route is the fixed spot, a turn, then a timed walk.
   - Routes are learned while idle, walking up to a running machine in small steps. The walk is kept where that machine's own prompt shows: the screen next to the prompt must show the machine's own timer. Two replays from the fixed spot (the walk, and a slightly longer one) must end there too before the route is kept. "Finish Food" is never pressed.
   - Without a route (or if one fails), the bot finds a free machine by its green glow and re-reads the row afterwards.
   - A route that cannot be learned is tried again later (10, 20, then 40 minutes apart); after four failed tries that machine is always found by its glow.
   - A route that ends at another machine (the prompt's screen shows a neighbour's timer, or "free" beside a running machine's prompt) has missed. One miss is allowed, since the fixed spot varies a little between trips; a second miss in a row drops the route, and it is learned again.
-- **Starting a machine:** after putting the food in, it clicks the part that pulses green (lever, knob or knife). It steps back if it is too close to see the part, then confirms the timer.
-- **Boards (upstairs):** found by turning round and by their glow.
+- **Starting a machine:** after putting the food in, it clicks the part that pulses green (lever, knob or knife), then confirms the new timer.
+  - It turns the camera to the machine's CLICK sign when the sign is off to the side, and steps back if it is too close to see the part.
+  - Where a walk ends with your character standing in front of the screen (toaster 5's often does), turning does not help: it clicks the part already pulsing in view and checks that the pulse stopped.
+- **Boards (upstairs):** the floor button always lands at the same spot facing the same way, so boards have routes too (a turn, then a short walk). A board without a route is found by its glow or its free PLACE FOOD sign.
 - **All machines busy:** it rolls and buys the food whose machine frees up first, then puts it in as soon as that machine frees.
 - **Wrong food in hand:** it trashes the food only when another machine is about to free and the food's own machines free clearly later (or at no time it could read).
   - When the food's machine is not found free, it looks again after 1, 5, 10, then 15 minutes.

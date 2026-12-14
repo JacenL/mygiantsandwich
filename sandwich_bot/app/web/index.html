@@ -295,13 +295,15 @@
           <li><b>Gets ready.</b> Teleports home, sets the camera to its standard view, and reads every machine's screen: toasters from beside the sandwich on the left, pans from the right, boards by turning round upstairs.</li>
           <li><b>Starts loaded machines first.</b> A machine with food in it that was never started ("CLICK LEVER/KNOB/KNIFE") earns nothing, so it is started straight away.</li>
           <li><b>Rolls for food.</b> When a machine is open, it pulls the lever until that food appears (Toaster Strudel, Raspberry or Kiwi) and buys it.</li>
-          <li><b>Delivers.</b> It walks the route it learned to an open machine, checks that the machine glows for that food, inserts it and clicks the start part (lever, knob or knife). Then it reads the new timer, and for toasters and pans it looks along the row again to make sure the right machine took it.</li>
+          <li><b>Delivers.</b> It walks the route it learned to an open machine, checks that the machine takes that food (it glows, or a board shows PLACE FOOD), inserts it and clicks the start part (lever, knob or knife) that pulses green. Then it reads the new timer, and the next time it reads that row it checks that the right machine took the food.</li>
           <li><b>Plans ahead.</b> When every machine is cooking, it checks the machine that frees up first (unless it just did), fetches its food and waits beside the lever until then.</li>
         </ol>
         <h3>Small things it handles</h3>
         <ul>
           <li><b>Routes:</b> while idle, it learns the walk to each running machine in small steps, stopping where that machine's own prompt shows (the screen beside it shows that machine's timer; it never presses "Finish Food"), and keeps the route only if walking it again, and a little further, ends there too. Until a route is known, it finds a free machine by its green glow. A route that leads to the wrong machine twice in a row is dropped and learned again.</li>
           <li><b>Wrong food in hand:</b> it throws the food away only when another machine is about to free and the food's own machines free clearly later. Food thrown away because its machine was never found free is not fetched again for 10 minutes.</li>
+          <li><b>A hidden sign:</b> where a walk ends with your character standing in front of the machine's screen (toaster 5's often does), it does not turn the camera to look for the CLICK sign: it clicks the part already pulsing green and checks that the pulse stopped.</li>
+          <li><b>Board timers:</b> a board's knife sweeps over its screen and changes the digits it shows, so the bot looks several times and checks each reading against the screen's progress bar.</li>
           <li><b>Money:</b> it only walks onto the Collect pad when your balance is below the amount set in Settings (1 Qa by default).</li>
           <li><b>Staying online:</b> a tiny step now and then stops Roblox's 20-minute idle kick.</li>
         </ul>

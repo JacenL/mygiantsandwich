@@ -1272,14 +1272,32 @@ class Game:
         return max(good) if good else None
 
     def _wait_sign(self, food: Food, fr: Frame, timeout: float = 1.5) -> tuple[Frame, object]:
-        """Just loaded: the machine's CLICK sign (it can take a moment to show)."""
+        """Just loaded: the machine's CLICK sign (it can take a moment to show). No
+        waiting on once only pieces of it show, either side of the character."""
         end = time.time() + timeout
         while True:
             sign = self._find_sign(fr, food.start_sign)
             if sign is not None or time.time() >= end:
                 return fr, sign
+            if self._sign_hidden(fr, food):
+                log.info("'%s' sign hidden behind the character", food.start_sign)
+                return fr, None
             self.sleep(0.1)
             fr = self.snap()
+
+    @staticmethod
+    def _sign_hidden(fr: Frame, food: Food) -> bool:
+        """Only pieces of the CLICK sign read near the middle: the character stands in
+        front of it (live, toaster 5's INSERT FOOD read 'INS!' and '10D' either side
+        of the character, 2026-12-14). Three letters at least, from the screen text."""
+        whole = tm.norm(food.start_sign).replace(" ", "")
+        for b in fr.text:
+            t = tm.norm(b.text).replace(" ", "")
+            if not 3 <= len(t) < len(whole) or not (0.2 <= b.cx / fr.W <= 0.8 and 0.3 <= b.cy / fr.H <= 0.8):
+                continue
+            if any(tm.ratio(t, whole[i:i + len(t)]) >= 0.8 for i in range(len(whole) - len(t) + 1)):
+                return True
+        return False
 
     def activate(self, food: Food, fr: Frame | None = None, sign=None, wait: float = 2.4) -> float:
         """Click the machine's start part (lever/knob/knife) and confirm the timer.
@@ -1288,7 +1306,9 @@ class Game:
         off-screen or behind the paid buttons: first turn the camera to centre the
         machine's CLICK sign (waiting up to ``wait`` s for it to show). Then click
         the part that pulses green (only a loaded, unstarted machine's part does),
-        and confirm on the sign itself. The older hover search is the last resort."""
+        and confirm on the sign itself. With no sign in view, a part that already
+        pulses in view is clicked before any turn: the character can stand in front
+        of the sign. The older hover search is the last resort."""
         st = status.STATUS.fields
         status.activity(f"Starting the {machine_label(food.machine).lower()}" if not st.get("target") else
                         f"Starting {machine_label(st['target']['machine'], st['target']['k'])}",
@@ -1302,15 +1322,22 @@ class Game:
             s = self._read_started_timer(fr, None, food)
             if s is not None:                    # already running (e.g. second attempt)
                 return time.time() + s
-            if time.time() >= end:
+            if time.time() >= end or self._sign_hidden(fr, food):
                 break
             self.sleep(0.15)
             fr = self.snap()
         self._mark("sign")
+        ahead = None                             # a part found pulsing before any turn
         if sign is not None and abs(sign.cx / fr.W - 0.5) <= L.SIGN_CENTRE_TOL:
             pass                                 # near the middle: its part is in view
         elif sign is not None and self._yaw_drag is not None:
             fr, sign = self._drag_to_sign(food, fr, sign)
+        elif sign is None and (ahead := self._start_part(food, None, pulsing_only=True)) is not None:
+            # the character stands in front of the sign: live (2026-12-12), toaster
+            # 5's was hidden at 2 of 6 route ends, and 26 arrow-key turns never read
+            # it, but the lever pulsed in view: click the part without turning
+            log.info("'%s' sign not in view, but the %s pulses in view", food.start_sign,
+                     food.start_sign.split()[-1].lower())
         elif sign is None and self._yaw_drag is not None and (found := self._look_round_for_sign(food)):
             fr, sign = found
         else:
@@ -1319,7 +1346,7 @@ class Game:
         self._mark("face")
         backed = 0
         for attempt in range(4):
-            found = self._start_part(food, sign)
+            found, ahead = (ahead, None) if ahead is not None else (self._start_part(food, sign), None)
             self._mark("part")
             if found is None and backed < 2:
                 # too close (a pan's knob is in front of it, below the view when
@@ -1397,10 +1424,11 @@ class Game:
         fr = self.snap()
         return fr, self._find_sign(fr, food.start_sign)
 
-    def _start_part(self, food: Food, sign) -> tuple[V.Blob, str] | None:
+    def _start_part(self, food: Food, sign, pulsing_only: bool = False) -> tuple[V.Blob, str] | None:
         """The part to click: the green part that pulses (sampled over ~1.4 s),
-        nearest the CLICK sign. For a pan, a solid green knob below the sign is
-        accepted too (the knob is green whatever the pulse phase)."""
+        nearest the CLICK sign (with no sign, nearest the character). For a pan, a
+        solid green knob below the sign is accepted too (the knob is green whatever
+        the pulse phase), unless ``pulsing_only``."""
         frames = [self.snap()]
         fr = frames[-1]
         h = max(sign.h, 0.02 * fr.H) if sign is not None else 0.03 * fr.H
@@ -1438,7 +1466,7 @@ class Game:
                 allc = [(p, "pulsing") for p in V.pulsing_parts(frames, self.cfg)]
                 if any(ok(p) for p, _ in allc):
                     break
-        if not allc and food.machine == "pan":
+        if not allc and food.machine == "pan" and not pulsing_only:
             allc = [(p, "green") for p in V.green_parts(fr, self.cfg) if sign is None or p.cy > sign.cy]
         cands = [c for c in allc if ok(c[0])]
         best = min(cands, key=lambda c: math.hypot(c[0].cx - ref[0], c[0].cy - ref[1])) if cands else None
@@ -1447,9 +1475,10 @@ class Game:
             boxes.append((sign.x0, sign.y0, sign.x1, sign.y1, (0, 0, 255)))
         if best is not None:
             boxes.append((best[0].x0, best[0].y0, best[0].x1, best[0].y1, (255, 0, 255)))
-        self.save_debug(fr, f"start_{food.machine}", boxes, stamp=best is None)
+        self.save_debug(fr, f"start_{food.machine}" + ("_ahead" if pulsing_only else ""), boxes, stamp=best is None)
         if best is None:
-            log.info("no pulsing/green %s part found near the sign (%d elsewhere)", food.machine, len(allc))
+            log.info("no pulsing%s %s part found %s (%d elsewhere)", "" if pulsing_only else "/green", food.machine,
+                     "near the sign" if sign is not None else "in view", len(allc))
         return best
 
     def _hands_empty(self, timeout: float = 1.2) -> Frame | None:
@@ -1478,7 +1507,17 @@ class Game:
         in view when the sign is unknown). When the timer cannot be read (the
         board's knife chops in front of its screen) it started at the click if the
         CLICK sign has gone from its place in two reads running, or -- with no sign
-        in view -- if the clicked ``part`` no longer pulses. None: not started."""
+        in view -- if the clicked ``part`` no longer pulses. None: not started.
+
+        With no sign but the clicked part known, one look over a pulse comes first:
+        the part stops pulsing at the click (a timer shows within ~0.3 s), and a
+        sign hidden behind the character hides its timer too (live, 2026-12-14:
+        7.0 s spent reading for a timer that could not show)."""
+        if sign is None and part is not None:
+            self.sleep(0.4)
+            if not self._still_pulsing(part):
+                log.info("%s timer not read, but the clicked part stopped pulsing: started", food.name)
+                return t_click + food.cook_s
         gone = 0
         for w in waits:
             self.sleep(w)
@@ -1493,14 +1532,17 @@ class Game:
                     return t_click + food.cook_s
         if sign is not None and self._sign_still_there(f, food, sign):
             return None                          # still says CLICK ...: not started, whatever else moved
-        if part is not None:
-            pad = 0.02 * f.H
-            still = any(b.x0 - pad <= part.cx <= b.x1 + pad and b.y0 - pad <= part.cy <= b.y1 + pad
-                        for b in V.pulsing_parts(self._sample(7), self.cfg))
-            if not still:
-                log.info("%s timer not readable, but the clicked part stopped pulsing: started", food.name)
-                return t_click + food.cook_s
+        if part is not None and not self._still_pulsing(part):
+            log.info("%s timer not readable, but the clicked part stopped pulsing: started", food.name)
+            return t_click + food.cook_s
         return None
+
+    def _still_pulsing(self, part) -> bool:
+        """Does the clicked part still pulse? Seven looks over one ~1.2 s pulse."""
+        frames = self._sample(7)
+        pad = 0.02 * frames[-1].H
+        return any(b.x0 - pad <= part.cx <= b.x1 + pad and b.y0 - pad <= part.cy <= b.y1 + pad
+                   for b in V.pulsing_parts(frames, self.cfg))
 
     def _sign_still_there(self, f: Frame, food: Food, sign) -> bool:
         h = max(sign.h, 20)

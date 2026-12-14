@@ -111,13 +111,13 @@ PROMPT_SCREEN_RIGHT = 0.25
 # screen is far off to the side, so a board's is the nearest one within these.
 BOARD_SCREEN_DX = 0.25
 BOARD_SCREEN_DY = 0.6
-# A CLICK sign out of view after a route's walk is looked for by tracked drags this
-# far from where the walk ended, in this order: right round to behind, then the left
-# side (a full turn is ~4600 points, the view ~1500 wide, so these cover the circle).
-# Live, toaster 5's was out of view every time, and further than 900 points either
-# side (2026-12-12: looks at +-450 and +-900 missed it); the arrow-key sweep found it
-# turning right for 9-11 steps (14-18 s) and lost the tracked yaw. A route remembers
-# the turn that centred its sign (``face``) when at least FACE_MIN_PTS.
+# A CLICK sign out of view after a route's walk, with no part pulsing in view either,
+# is looked for by tracked drags this far from where the walk ended, in this order:
+# right round to behind, then the left side (a full turn is ~4600 points, the view
+# ~1500 wide, so these cover the circle). Toaster 5's "missing" sign was in fact
+# right ahead, behind the character (probe, 2026-12-14): there the pulsing lever is
+# clicked without turning. A route remembers the turn that centred its sign
+# (``face``) when at least FACE_MIN_PTS.
 SIGN_LOOK_PTS = (600, 1200, 1800, 2300, -600, -1200, -1800)
 FACE_MIN_PTS = 150
 # ... and the screen of the machine the character stands at is often hidden behind
